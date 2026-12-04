@@ -45,6 +45,36 @@ static int is_readable_addr(uintptr_t addr, size_t len) {
     return (info.protection & VM_PROT_READ) != 0;
 }
 
+static void dump_window(uintptr_t base, uintptr_t target) {
+    uintptr_t start = target - 0x10;
+    const size_t word_count = 12; // 48 bytes: -0x10 .. +0x1c
+    const size_t total_bytes = word_count * sizeof(uint32_t);
+
+    if (!is_readable_addr(start, total_bytes)) {
+        char err_line[256];
+        snprintf(err_line, sizeof(err_line), "WINDOW_UNREADABLE | base=0x%lx | target=0x%lx\n",
+                 (unsigned long)base, (unsigned long)target);
+        append_log(err_line);
+        return;
+    }
+
+    uint32_t words[12];
+    memcpy(words, (const void *)start, total_bytes);
+
+    char hex_buf[256];
+    size_t pos = 0;
+    for (size_t i = 0; i < word_count && pos + 14 < sizeof(hex_buf); i++) {
+        intptr_t rel = (intptr_t)(start + i * 4) - (intptr_t)target;
+        pos += (size_t)snprintf(hex_buf + pos, sizeof(hex_buf) - pos,
+                                "%+ld:0x%08x ", (long)rel, words[i]);
+    }
+
+    char out[640];
+    snprintf(out, sizeof(out), "DUMP | base=0x%lx | target=0x%lx | %s\n",
+             (unsigned long)base, (unsigned long)target, hex_buf);
+    append_log(out);
+}
+
 static void check_image(const struct mach_header *mh, intptr_t slide) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -57,21 +87,7 @@ static void check_image(const struct mach_header *mh, intptr_t slide) {
                 if (!g_logged_target) {
                     g_logged_target = 1;
                     pthread_mutex_unlock(&g_lock);
-
-                    uint32_t opcode = 0;
-                    int readable = is_readable_addr(target, sizeof(opcode));
-                    if (readable) {
-                        memcpy(&opcode, (const void *)target, sizeof(opcode));
-                    }
-
-                    char line[600];
-                    snprintf(line, sizeof(line),
-                             "FOUND | base=0x%lx | target=0x%lx | readable=%d | insn=0x%08x\n",
-                             (unsigned long)base,
-                             (unsigned long)target,
-                             readable,
-                             opcode);
-                    append_log(line);
+                    dump_window(base, target);
                 } else {
                     pthread_mutex_unlock(&g_lock);
                 }
