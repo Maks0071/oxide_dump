@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -49,10 +50,39 @@ static void copy_nsstring_safe(id obj, char *out, size_t out_len) {
     out[j] = '\0';
 }
 
+static void dump_env_vars_and_paths(void) {
+    const char *keys[] = {
+        "HOME",
+        "TMPDIR",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "CFFIXED_USER_HOME"
+    };
+    size_t nkeys = sizeof(keys) / sizeof(keys[0]);
+
+    for (size_t i = 0; i < nkeys; i++) {
+        const char *val = getenv(keys[i]);
+        char line[600];
+        snprintf(line, sizeof(line), "  ENV_VAR | %s=%s\n", keys[i], val ? val : "(null)");
+        append_log(line);
+    }
+
+    NSString *homeDir = NSHomeDirectory();
+    NSString *tmpDir = NSTemporaryDirectory();
+    char p_line[900];
+    snprintf(p_line, sizeof(p_line), "  SYS_DIRS | home=%s | tmp=%s\n",
+             homeDir ? [homeDir UTF8String] : "(null)",
+             tmpDir ? [tmpDir UTF8String] : "(null)");
+    append_log(p_line);
+}
+
 static void dump_bundle_and_images(const char *tag) {
     char hdr[160];
     snprintf(hdr, sizeof(hdr), "ENV_START | tag=%s\n", tag ? tag : "env");
     append_log(hdr);
+
+    dump_env_vars_and_paths();
 
     NSBundle *mainBundle = [NSBundle mainBundle];
     NSString *bundlePath = [mainBundle bundlePath];
