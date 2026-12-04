@@ -86,12 +86,38 @@ static void dump_bundle_and_images(const char *tag) {
 
     NSBundle *mainBundle = [NSBundle mainBundle];
     NSString *bundlePath = [mainBundle bundlePath];
+    NSDictionary *infoDict = [mainBundle infoDictionary];
+    NSString *bundleId = [infoDict objectForKey:@"CFBundleIdentifier"];
+    NSString *shortVer = [infoDict objectForKey:@"CFBundleShortVersionString"];
+    NSString *buildVer = [infoDict objectForKey:@"CFBundleVersion"];
+
+    char info_line[640];
+    snprintf(info_line, sizeof(info_line), "  BUNDLE_INFO | id=%s | ver=%s (%s)\n",
+             bundleId ? [bundleId UTF8String] : "(null)",
+             shortVer ? [shortVer UTF8String] : "(null)",
+             buildVer ? [buildVer UTF8String] : "(null)");
+    append_log(info_line);
+
     if (bundlePath) {
         char b_line[600];
         snprintf(b_line, sizeof(b_line), "  BUNDLE_PATH | %s\n", [bundlePath UTF8String]);
         append_log(b_line);
 
         NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *provPath = [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"];
+        NSString *sigPath = [bundlePath stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
+        BOOL hasProv = [fm fileExistsAtPath:provPath];
+        BOOL hasSig = [fm fileExistsAtPath:sigPath];
+        NSArray<NSString *> *rootItems = [fm contentsOfDirectoryAtPath:bundlePath error:nil];
+
+        char sig_line[320];
+        snprintf(sig_line, sizeof(sig_line),
+                 "  BUNDLE_SIG | mobileprovision=%s | code_resources=%s | root_items=%lu\n",
+                 hasProv ? "YES" : "NO",
+                 hasSig ? "YES" : "NO",
+                 (unsigned long)(rootItems ? [rootItems count] : 0));
+        append_log(sig_line);
+
         NSString *fwPath = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
         NSArray<NSString *> *fwItems = [fm contentsOfDirectoryAtPath:fwPath error:nil];
         if (fwItems) {
