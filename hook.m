@@ -1,4 +1,7 @@
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -44,6 +47,42 @@ static void copy_nsstring_safe(id obj, char *out, size_t out_len) {
     out[j] = '\0';
 }
 
+static void dump_backtrace_on_alert(void) {
+    void *frames[32] = {0};
+    int count = backtrace(frames, 32);
+
+    char hdr[128];
+    snprintf(hdr, sizeof(hdr), "BT_START | frames=%d\n", count);
+    append_log(hdr);
+
+    for (int i = 0; i < count; i++) {
+        uintptr_t addr = (uintptr_t)frames[i];
+        Dl_info info;
+        memset(&info, 0, sizeof(info));
+        int ok = dladdr(frames[i], &info);
+
+        const char *fname = (ok && info.dli_fname) ? info.dli_fname : "?";
+        const char *short_name = strrchr(fname, '/');
+        short_name = short_name ? (short_name + 1) : fname;
+
+        uintptr_t base = (ok && info.dli_fbase) ? (uintptr_t)info.dli_fbase : 0;
+        uintptr_t off = (base != 0 && addr >= base) ? (addr - base) : 0;
+        const char *sname = (ok && info.dli_sname && info.dli_sname[0] != '\0') ? info.dli_sname : "-";
+
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "  BT[%02d] | mod=%s | addr=0x%lx | base=0x%lx | off=0x%lx | sym=%s\n",
+                 i,
+                 short_name,
+                 (unsigned long)addr,
+                 (unsigned long)base,
+                 (unsigned long)off,
+                 sname);
+        append_log(line);
+    }
+    append_log("BT_END\n");
+}
+
 static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInteger preferredStyle) {
     char t_buf[256];
     char m_buf[512];
@@ -54,6 +93,10 @@ static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInt
     snprintf(line, sizeof(line), "ALERT_SHOWN | style=%ld | title=\"%s\" | msg=\"%s\"\n",
              (long)preferredStyle, t_buf, m_buf);
     append_log(line);
+
+    if (strstr(m_buf, "security threat") != NULL || strstr(m_buf, "OXIDE") != NULL || strstr(t_buf, "LoadControl") != NULL) {
+        dump_backtrace_on_alert();
+    }
 
     typedef id (*AlertFn)(id, SEL, id, id, NSInteger);
     AlertFn orig_fn = (AlertFn)g_orig_alert_imp;
