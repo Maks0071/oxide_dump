@@ -152,6 +152,13 @@ static void dump_bundle_and_images(const char *tag) {
     append_log("ENV_END\n");
 }
 
+static void *alive_check_thread(void *arg) {
+    (void)arg;
+    sleep(3);
+    append_log("STILL_ALIVE_AFTER_3S\n");
+    return NULL;
+}
+
 static void *env_worker_thread(void *arg) {
     (void)arg;
     usleep(500000);
@@ -213,9 +220,16 @@ static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInt
              (long)preferredStyle, t_buf, m_buf);
     append_log(line);
 
-    if (strstr(m_buf, "security threat") != NULL || strstr(m_buf, "OXIDE") != NULL) {
+    if (strstr(m_buf, "security threat") != NULL) {
+        append_log("BLOCKING_SECURITY_ALERT_UI\n");
         dump_bundle_and_images("on_security_alert");
         dump_backtrace_on_alert();
+
+        pthread_t atid;
+        pthread_create(&atid, NULL, alive_check_thread, NULL);
+        pthread_detach(atid);
+
+        return nil;
     }
 
     typedef id (*AlertFn)(id, SEL, id, id, NSInteger);
