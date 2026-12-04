@@ -1,14 +1,13 @@
 #import <Foundation/Foundation.h>
-#include <dlfcn.h>
-#include <mach-o/dyld.h>
+#import <UIKit/UIKit.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_started = 0;
+static int g_swizzled = 0;
 
 static void append_log(const char *text) {
     pthread_mutex_lock(&g_lock);
@@ -25,98 +24,83 @@ static void append_log(const char *text) {
     pthread_mutex_unlock(&g_lock);
 }
 
-typedef void *(*il2cpp_domain_get_t)(void);
-typedef void **(*il2cpp_domain_get_assemblies_t)(void *domain, size_t *size);
-typedef void *(*il2cpp_assembly_get_image_t)(void *assembly);
-typedef const char *(*il2cpp_image_get_name_t)(void *image);
-typedef size_t (*il2cpp_image_get_class_count_t)(void *image);
-typedef void *(*il2cpp_image_get_class_t)(void *image, size_t index);
-typedef const char *(*il2cpp_class_get_name_t)(void *klass);
-typedef const char *(*il2cpp_class_get_namespace_t)(void *klass);
+static void sanitize_text(NSString *str, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+    if (!str || ![str isKindOfClass:[NSString class]]) return;
 
-static void *worker_thread(void *arg) {
-    (void)arg;
-    sleep(4);
-    append_log("WORKER_WAKEUP\n");
+    const char *raw = [str UTF8String];
+    if (!raw) return;
 
-    void *unity_handle = NULL;
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name != NULL && strstr(name, "UnityFramework") != NULL) {
-            unity_handle = dlopen(name, RTLD_NOLOAD);
-            break;
+    size_t j = 0;
+    for (size_t i = 0; raw[i] != '\0' && j + 1 < out_len; i++) {
+        char c = raw[i];
+        if (c == '\n' || c == '\r') {
+            out[j++] = ' ';
+        } else {
+            out[j++] = c;
         }
     }
+    out[j] = '\0';
+}
 
-    il2cpp_domain_get_t fn_domain_get = (il2cpp_domain_get_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_domain_get");
-    il2cpp_domain_get_assemblies_t fn_get_assemblies = (il2cpp_domain_get_assemblies_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
-    il2cpp_assembly_get_image_t fn_get_image = (il2cpp_assembly_get_image_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_assembly_get_image");
-    il2cpp_image_get_name_t fn_image_name = (il2cpp_image_get_name_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_image_get_name");
-    il2cpp_image_get_class_count_t fn_class_count = (il2cpp_image_get_class_count_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_image_get_class_count");
-    il2cpp_image_get_class_t fn_get_class = (il2cpp_image_get_class_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_image_get_class");
-    il2cpp_class_get_name_t fn_class_name = (il2cpp_class_get_name_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_class_get_name");
-    il2cpp_class_get_namespace_t fn_class_ns = (il2cpp_class_get_namespace_t)dlsym(unity_handle ?: RTLD_DEFAULT, "il2cpp_class_get_namespace");
+@interface UIAlertController (OxideHook)
++ (instancetype)oxide_alertControllerWithTitle:(nullable NSString *)title
+                                       message:(nullable NSString *)message
+                                preferredStyle:(UIAlertControllerStyle)preferredStyle;
+@end
 
-    char info[512];
-    snprintf(info, sizeof(info),
-             "IL2CPP_EXPORTS | handle=0x%lx | domain_get=%d | assemblies=%d | class_count=%d | class_name=%d\n",
-             (unsigned long)(uintptr_t)unity_handle,
-             fn_domain_get != NULL,
-             fn_get_assemblies != NULL,
-             fn_class_count != NULL,
-             fn_class_name != NULL);
-    append_log(info);
+@implementation UIAlertController (OxideHook)
 
-    if (fn_domain_get && fn_get_assemblies && fn_get_image && fn_image_name && fn_class_count && fn_get_class && fn_class_name) {
-        void *domain = fn_domain_get();
-        size_t asm_count = 0;
-        void **assemblies = fn_get_assemblies(domain, &asm_count);
++ (instancetype)oxide_alertControllerWithTitle:(nullable NSString *)title
+                                       message:(nullable NSString *)message
+                                preferredStyle:(UIAlertControllerStyle)preferredStyle {
+    char t_buf[256];
+    char m_buf[512];
+    sanitize_text(title, t_buf, sizeof(t_buf));
+    sanitize_text(message, m_buf, sizeof(m_buf));
 
-        char asm_hdr[128];
-        snprintf(asm_hdr, sizeof(asm_hdr), "DUMP_START | domain=0x%lx | assemblies=%zu\n",
-                 (unsigned long)(uintptr_t)domain, asm_count);
-        append_log(asm_hdr);
+    char line[832];
+    snprintf(line, sizeof(line), "ALERT_SHOWN | style=%ld | title=\"%s\" | msg=\"%s\"\n",
+             (long)preferredStyle, t_buf, m_buf);
+    append_log(line);
 
-        for (size_t a = 0; a < asm_count; a++) {
-            void *img = fn_get_image(assemblies[a]);
-            if (!img) continue;
-            const char *iname = fn_image_name(img);
-            size_t ccount = fn_class_count(img);
+    return [self oxide_alertControllerWithTitle:title
+                                        message:message
+                                 preferredStyle:preferredStyle];
+}
 
-            char img_line[256];
-            snprintf(img_line, sizeof(img_line), "ASM | %s | classes=%zu\n", iname ? iname : "?", ccount);
-            append_log(img_line);
+@end
 
-            if (iname && (strstr(iname, "Assembly-CSharp") != NULL || strstr(iname, "Oxide") != NULL || strstr(iname, "Security") != NULL)) {
-                for (size_t c = 0; c < ccount; c++) {
-                    void *klass = fn_get_class(img, c);
-                    if (!klass) continue;
-                    const char *cname = fn_class_name(klass);
-                    const char *cns = fn_class_ns ? fn_class_ns(klass) : "";
-                    char cline[320];
-                    snprintf(cline, sizeof(cline), "  CLASS | %s.%s\n", cns ? cns : "", cname ? cname : "?");
-                    append_log(cline);
-                }
-            }
-        }
-        append_log("DUMP_FINISHED\n");
+static void install_alert_swizzle(void) {
+    pthread_mutex_lock(&g_lock);
+    if (g_swizzled) {
+        pthread_mutex_unlock(&g_lock);
+        return;
     }
+    g_swizzled = 1;
+    pthread_mutex_unlock(&g_lock);
 
-    return NULL;
+    Class cls = [UIAlertController class];
+    SEL orig_sel = @selector(alertControllerWithTitle:message:preferredStyle:);
+    SEL hook_sel = @selector(oxide_alertControllerWithTitle:message:preferredStyle:);
+
+    Method orig_method = class_getClassMethod(cls, orig_sel);
+    Method hook_method = class_getClassMethod(cls, hook_sel);
+
+    char status[256];
+    if (orig_method && hook_method) {
+        method_exchangeImplementations(orig_method, hook_method);
+        snprintf(status, sizeof(status), "ALERT_SWIZZLE_OK | cls=%s\n", class_getName(cls));
+    } else {
+        snprintf(status, sizeof(status), "ALERT_SWIZZLE_FAIL | orig=%p | hook=%p\n",
+                 (void *)orig_method, (void *)hook_method);
+    }
+    append_log(status);
 }
 
 __attribute__((constructor))
 static void dylib_entry(void) {
     append_log("DYLIB_CONSTRUCTOR_START\n");
-    pthread_mutex_lock(&g_lock);
-    if (!g_started) {
-        g_started = 1;
-        pthread_mutex_unlock(&g_lock);
-        pthread_t tid;
-        pthread_create(&tid, NULL, worker_thread, NULL);
-        pthread_detach(tid);
-    } else {
-        pthread_mutex_unlock(&g_lock);
-    }
+    install_alert_swizzle();
 }
