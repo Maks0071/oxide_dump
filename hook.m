@@ -7,6 +7,7 @@
 
 static const uintptr_t kInitOffset = 0x01b71518;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_logged_target = 0;
 
 static void append_log(const char *text) {
     pthread_mutex_lock(&g_lock);
@@ -23,25 +24,51 @@ static void append_log(const char *text) {
     pthread_mutex_unlock(&g_lock);
 }
 
-static uintptr_t get_unity_framework_base(void) {
+static void check_image(const struct mach_header *mh, intptr_t slide) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name != NULL && strstr(name, "UnityFramework") != NULL) {
-            const struct mach_header *hdr = _dyld_get_image_header(i);
-            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-            return (uintptr_t)hdr + (uintptr_t)slide;
+        if (_dyld_get_image_header(i) == mh) {
+            const char *name = _dyld_get_image_name(i);
+            if (name != NULL && strstr(name, "UnityFramework") != NULL) {
+                uintptr_t base = (uintptr_t)mh + (uintptr_t)slide;
+                uintptr_t target = base + kInitOffset;
+                pthread_mutex_lock(&g_lock);
+                if (!g_logged_target) {
+                    g_logged_target = 1;
+                    pthread_mutex_unlock(&g_lock);
+                    char line[512];
+                    snprintf(line, sizeof(line),
+                             "FOUND | img=%s | base=0x%lx | target(0x01b71518)=0x%lx\n",
+                             name, (unsigned long)base, (unsigned long)target);
+                    append_log(line);
+                } else {
+                    pthread_mutex_unlock(&g_lock);
+                }
+            }
+            break;
         }
     }
-    return 0;
+}
+
+static void on_image_added(const struct mach_header *mh, intptr_t slide) {
+    check_image(mh, slide);
 }
 
 __attribute__((constructor))
 static void dylib_entry(void) {
-    uintptr_t base = get_unity_framework_base();
-    uintptr_t target = (base != 0) ? (base + kInitOffset) : 0;
-    char line[256];
-    snprintf(line, sizeof(line), "LOADED | UnityFramework base=0x%lx | target(0x01b71518)=0x%lx\n",
-             (unsigned long)base, (unsigned long)target);
-    append_log(line);
+    append_log("DYLIB_CONSTRUCTOR_START\n");
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header *hdr = _dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const char *name = _dyld_get_image_name(i);
+        if (name != NULL && strstr(name, "Unity") != NULL) {
+            char info[512];
+            snprintf(info, sizeof(info), "INIT_IMG | %s | base=0x%lx\n",
+                     name, (unsigned long)((uintptr_t)hdr + (uintptr_t)slide));
+            append_log(info);
+        }
+        check_image(hdr, slide);
+    }
+    dyld_register_func_for_add_image(on_image_added);
 }
