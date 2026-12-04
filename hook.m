@@ -1,14 +1,14 @@
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-static const uintptr_t kInitOffset = 0x01b71518;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_checked_once = 0;
+static int g_dumped_images = 0;
 
 static void append_log(const char *text) {
     pthread_mutex_lock(&g_lock);
@@ -45,76 +45,57 @@ static int is_readable_addr(uintptr_t addr, size_t len) {
     return (info.protection & VM_PROT_READ) != 0;
 }
 
-static void probe_target(const struct mach_header *mh, const char *name) {
-    uintptr_t text_base = (uintptr_t)mh;
-    uintptr_t target = text_base + kInitOffset;
-
-    uint32_t insns[4] = {0};
-    int readable = is_readable_addr(target, sizeof(insns));
-    if (readable) {
-        memcpy(insns, (const void *)target, sizeof(insns));
-    }
-
-    vm_address_t page_start = (vm_address_t)(target & ~(uintptr_t)(vm_page_size - 1));
-    kern_return_t kr_rw = vm_protect(mach_task_self(),
-                                     page_start,
-                                     (vm_size_t)vm_page_size,
-                                     FALSE,
-                                     VM_PROT_READ | VM_PROT_WRITE);
-    kern_return_t kr_restore = KERN_SUCCESS;
-    if (kr_rw == KERN_SUCCESS) {
-        kr_restore = vm_protect(mach_task_self(),
-                                page_start,
-                                (vm_size_t)vm_page_size,
-                                FALSE,
-                                VM_PROT_READ | VM_PROT_EXECUTE);
-    }
-
-    char line[640];
-    snprintf(line, sizeof(line),
-             "PROBE | img=%s | target=0x%lx | r=%d | insn0=0x%08x | rw_kr=%d | rx_kr=%d\n",
-             name,
-             (unsigned long)target,
-             readable,
-             insns[0],
-             (int)kr_rw,
-             (int)kr_restore);
-    append_log(line);
-}
-
-static void check_image(const struct mach_header *mh, intptr_t slide) {
-    (void)slide;
+static void dump_loaded_images(void) {
     uint32_t count = _dyld_image_count();
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr), "IMAGES_SCAN | count=%u\n", count);
+    append_log(hdr);
+
     for (uint32_t i = 0; i < count; i++) {
-        if (_dyld_get_image_header(i) == mh) {
-            const char *name = _dyld_get_image_name(i);
-            if (name != NULL && strstr(name, "UnityFramework") != NULL) {
-                pthread_mutex_lock(&g_lock);
-                if (!g_checked_once) {
-                    g_checked_once = 1;
-                    pthread_mutex_unlock(&g_lock);
-                    probe_target(mh, name);
-                } else {
-                    pthread_mutex_unlock(&g_lock);
-                }
-            }
-            break;
+        const char *name = _dyld_get_image_name(i);
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        if (name == NULL || mh == NULL) continue;
+
+        if (strstr(name, "/OXIDE.app/") != NULL ||
+            strstr(name, "UnityFramework") != NULL ||
+            strstr(name, "libloader") != NULL ||
+            strstr(name, "hook.dylib") != NULL) {
+            char line[640];
+            snprintf(line, sizeof(line), "  IMG[%u] | base=0x%lx | slide=0x%lx | %s\n",
+                     i, (unsigned long)mh, (unsigned long)slide, name);
+            append_log(line);
         }
     }
 }
 
 static void on_image_added(const struct mach_header *mh, intptr_t slide) {
-    check_image(mh, slide);
+    (void)slide;
+    const char *name = NULL;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        if (_dyld_get_image_header(i) == mh) {
+            name = _dyld_get_image_name(i);
+            break;
+        }
+    }
+    if (name != NULL && (strstr(name, "UnityFramework") != NULL || strstr(name, "libloader") != NULL)) {
+        char line[560];
+        snprintf(line, sizeof(line), "ADD_IMAGE | base=0x%lx | %s\n", (unsigned long)mh, name);
+        append_log(line);
+    }
 }
 
 __attribute__((constructor))
 static void dylib_entry(void) {
     append_log("DYLIB_CONSTRUCTOR_START\n");
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const struct mach_header *hdr = _dyld_get_image_header(i);
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        check_image(hdr, slide);
+    pthread_mutex_lock(&g_lock);
+    if (!g_dumped_images) {
+        g_dumped_images = 1;
+        pthread_mutex_unlock(&g_lock);
+        dump_loaded_images();
+    } else {
+        pthread_mutex_unlock(&g_lock);
     }
     _dyld_register_func_for_add_image(on_image_added);
 }
