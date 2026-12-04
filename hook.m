@@ -37,9 +37,7 @@ static void check_image(const struct mach_header *mh, intptr_t slide) {
                     g_logged_target = 1;
                     pthread_mutex_unlock(&g_lock);
                     char line[512];
-                    snprintf(line, sizeof(line),
-                             "FOUND | img=%s | base=0x%lx | target(0x01b71518)=0x%lx\n",
-                             name, (unsigned long)base, (unsigned long)target);
+                    snprintf(line, sizeof(line), "FOUND | img=%s | base=0x%lx | target(0x01b71518)=0x%lx\n", name, (unsigned long)base, (unsigned long)target);
                     append_log(line);
                 } else {
                     pthread_mutex_unlock(&g_lock);
@@ -64,11 +62,10 @@ static void dylib_entry(void) {
         const char *name = _dyld_get_image_name(i);
         if (name != NULL && strstr(name, "Unity") != NULL) {
             char info[512];
-            snprintf(info, sizeof(info), "INIT_IMG | %s | base=0x%lx\n",
-                     name, (unsigned long)((uintptr_t)hdr + (uintptr_t)slide));
+            snprintf(info, sizeof(info), "INIT_IMG | %s | base=0x%lx\n", name, (unsigned long)((uintptr_t)hdr + (uintptr_t)slide));
             append_log(info);
         }
         check_image(hdr, slide);
     }
-    dyld_register_func_for_add_image(on_image_added);
+    _dyld_register_func_for_add_image(on_image_added);
 }
