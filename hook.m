@@ -11,9 +11,17 @@
 #include <string.h>
 #include <unistd.h>
 
+#define DYLD_INTERPOSE(_replacement, _replacee) \
+    __attribute__((used)) static struct { \
+        const void *replacement; \
+        const void *replacee; \
+    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
+        (const void *)(uintptr_t)&_replacement, \
+        (const void *)(uintptr_t)&_replacee \
+    };
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_swizzled = 0;
-static int g_env_dumped = 0;
 static IMP g_orig_alert_imp = NULL;
 
 static void append_log(const char *text) {
@@ -50,135 +58,12 @@ static void copy_nsstring_safe(id obj, char *out, size_t out_len) {
     out[j] = '\0';
 }
 
-static void dump_env_vars_and_paths(void) {
-    const char *keys[] = {
-        "HOME",
-        "TMPDIR",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FRAMEWORK_PATH",
-        "CFFIXED_USER_HOME"
-    };
-    size_t nkeys = sizeof(keys) / sizeof(keys[0]);
-
-    for (size_t i = 0; i < nkeys; i++) {
-        const char *val = getenv(keys[i]);
-        char line[600];
-        snprintf(line, sizeof(line), "  ENV_VAR | %s=%s\n", keys[i], val ? val : "(null)");
-        append_log(line);
-    }
-
-    NSString *homeDir = NSHomeDirectory();
-    NSString *tmpDir = NSTemporaryDirectory();
-    char p_line[900];
-    snprintf(p_line, sizeof(p_line), "  SYS_DIRS | home=%s | tmp=%s\n",
-             homeDir ? [homeDir UTF8String] : "(null)",
-             tmpDir ? [tmpDir UTF8String] : "(null)");
-    append_log(p_line);
-}
-
-static void dump_bundle_and_images(const char *tag) {
-    char hdr[160];
-    snprintf(hdr, sizeof(hdr), "ENV_START | tag=%s\n", tag ? tag : "env");
-    append_log(hdr);
-
-    dump_env_vars_and_paths();
-
-    NSBundle *mainBundle = [NSBundle mainBundle];
-    NSString *bundlePath = [mainBundle bundlePath];
-    NSDictionary *infoDict = [mainBundle infoDictionary];
-    NSString *bundleId = [infoDict objectForKey:@"CFBundleIdentifier"];
-    NSString *shortVer = [infoDict objectForKey:@"CFBundleShortVersionString"];
-    NSString *buildVer = [infoDict objectForKey:@"CFBundleVersion"];
-
-    char info_line[640];
-    snprintf(info_line, sizeof(info_line), "  BUNDLE_INFO | id=%s | ver=%s (%s)\n",
-             bundleId ? [bundleId UTF8String] : "(null)",
-             shortVer ? [shortVer UTF8String] : "(null)",
-             buildVer ? [buildVer UTF8String] : "(null)");
-    append_log(info_line);
-
-    if (bundlePath) {
-        char b_line[600];
-        snprintf(b_line, sizeof(b_line), "  BUNDLE_PATH | %s\n", [bundlePath UTF8String]);
-        append_log(b_line);
-
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *provPath = [bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"];
-        NSString *sigPath = [bundlePath stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
-        BOOL hasProv = [fm fileExistsAtPath:provPath];
-        BOOL hasSig = [fm fileExistsAtPath:sigPath];
-        NSArray<NSString *> *rootItems = [fm contentsOfDirectoryAtPath:bundlePath error:nil];
-
-        char sig_line[320];
-        snprintf(sig_line, sizeof(sig_line),
-                 "  BUNDLE_SIG | mobileprovision=%s | code_resources=%s | root_items=%lu\n",
-                 hasProv ? "YES" : "NO",
-                 hasSig ? "YES" : "NO",
-                 (unsigned long)(rootItems ? [rootItems count] : 0));
-        append_log(sig_line);
-
-        NSString *fwPath = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
-        NSArray<NSString *> *fwItems = [fm contentsOfDirectoryAtPath:fwPath error:nil];
-        if (fwItems) {
-            char fhdr[128];
-            snprintf(fhdr, sizeof(fhdr), "  FRAMEWORKS_DIR | count=%lu\n", (unsigned long)[fwItems count]);
-            append_log(fhdr);
-            for (NSString *item in fwItems) {
-                char iline[384];
-                snprintf(iline, sizeof(iline), "    FW_ITEM | %s\n", [item UTF8String]);
-                append_log(iline);
-            }
-        }
-    }
-
-    uint32_t img_count = _dyld_image_count();
-    char ihdr[160];
-    snprintf(ihdr, sizeof(ihdr), "  DYLD_IMAGES | total=%u\n", img_count);
-    append_log(ihdr);
-
-    for (uint32_t i = 0; i < img_count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!name) continue;
-        if (strstr(name, "/System/Library/") == NULL && strstr(name, "/usr/lib/") == NULL) {
-            const struct mach_header *mh = _dyld_get_image_header(i);
-            char mline[640];
-            snprintf(mline, sizeof(mline), "    IMG[%u] | base=0x%lx | %s\n",
-                     i, (unsigned long)(uintptr_t)mh, name);
-            append_log(mline);
-        }
-    }
-
-    append_log("ENV_END\n");
-}
-
-static void *alive_check_thread(void *arg) {
-    (void)arg;
-    sleep(3);
-    append_log("STILL_ALIVE_AFTER_3S\n");
-    return NULL;
-}
-
-static void *env_worker_thread(void *arg) {
-    (void)arg;
-    usleep(500000);
-    pthread_mutex_lock(&g_lock);
-    if (!g_env_dumped) {
-        g_env_dumped = 1;
-        pthread_mutex_unlock(&g_lock);
-        dump_bundle_and_images("after_500ms");
-    } else {
-        pthread_mutex_unlock(&g_lock);
-    }
-    return NULL;
-}
-
-static void dump_backtrace_on_alert(void) {
+static void dump_backtrace_tag(const char *tag) {
     void *frames[32] = {0};
     int count = backtrace(frames, 32);
 
-    char hdr[128];
-    snprintf(hdr, sizeof(hdr), "BT_START | frames=%d\n", count);
+    char hdr[192];
+    snprintf(hdr, sizeof(hdr), "BT_START | tag=%s | frames=%d\n", tag ? tag : "bt", count);
     append_log(hdr);
 
     for (int i = 0; i < count; i++) {
@@ -209,6 +94,37 @@ static void dump_backtrace_on_alert(void) {
     append_log("BT_END\n");
 }
 
+static void hooked_exit(int status) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), "INTERCEPTED_EXIT | status=%d (blocked)\n", status);
+    append_log(msg);
+    dump_backtrace_tag("exit");
+    pthread_exit(NULL);
+}
+
+static void hooked__exit(int status) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), "INTERCEPTED__EXIT | status=%d (blocked)\n", status);
+    append_log(msg);
+    dump_backtrace_tag("_exit");
+    pthread_exit(NULL);
+}
+
+static void hooked_abort(void) {
+    append_log("INTERCEPTED_ABORT\n");
+    dump_backtrace_tag("abort");
+    typedef void (*AbortFn)(void);
+    AbortFn orig = (AbortFn)dlsym(RTLD_NEXT, "abort");
+    if (orig) {
+        orig();
+    }
+    _exit(1);
+}
+
+DYLD_INTERPOSE(hooked_exit, exit)
+DYLD_INTERPOSE(hooked__exit, _exit)
+DYLD_INTERPOSE(hooked_abort, abort)
+
 static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInteger preferredStyle) {
     char t_buf[256];
     char m_buf[512];
@@ -222,13 +138,7 @@ static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInt
 
     if (strstr(m_buf, "security threat") != NULL) {
         append_log("BLOCKING_SECURITY_ALERT_UI\n");
-        dump_bundle_and_images("on_security_alert");
-        dump_backtrace_on_alert();
-
-        pthread_t atid;
-        pthread_create(&atid, NULL, alive_check_thread, NULL);
-        pthread_detach(atid);
-
+        dump_backtrace_tag("security_alert");
         return nil;
     }
 
@@ -278,7 +188,4 @@ __attribute__((constructor))
 static void dylib_entry(void) {
     append_log("DYLIB_CONSTRUCTOR_START\n");
     install_alert_hook();
-    pthread_t tid;
-    pthread_create(&tid, NULL, env_worker_thread, NULL);
-    pthread_detach(tid);
 }
