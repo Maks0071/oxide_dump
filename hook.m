@@ -1,6 +1,5 @@
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
-#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -9,7 +8,7 @@
 
 static const uintptr_t kInitOffset = 0x01b71518;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_dumped_once = 0;
+static int g_checked_once = 0;
 
 static void append_log(const char *text) {
     pthread_mutex_lock(&g_lock);
@@ -46,70 +45,55 @@ static int is_readable_addr(uintptr_t addr, size_t len) {
     return (info.protection & VM_PROT_READ) != 0;
 }
 
-static void inspect_unity(const struct mach_header_64 *mh, intptr_t slide, const char *name) {
+static void probe_target(const struct mach_header *mh, const char *name) {
     uintptr_t text_base = (uintptr_t)mh;
     uintptr_t target = text_base + kInitOffset;
 
-    uintptr_t text_start = 0;
-    uintptr_t text_end = 0;
-
-    const uint8_t *cursor = (const uint8_t *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        const struct load_command *cmd = (const struct load_command *)cursor;
-        if (cmd->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg = (const struct segment_command_64 *)cursor;
-            if (strcmp(seg->segname, "__TEXT") == 0) {
-                text_start = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
-                text_end = text_start + (uintptr_t)seg->vmsize;
-            }
-        }
-        cursor += cmd->cmdsize;
+    uint32_t insns[4] = {0};
+    int readable = is_readable_addr(target, sizeof(insns));
+    if (readable) {
+        memcpy(insns, (const void *)target, sizeof(insns));
     }
 
-    int in_text = (text_start != 0 && target >= text_start && target < text_end) ? 1 : 0;
+    vm_address_t page_start = (vm_address_t)(target & ~(uintptr_t)(vm_page_size - 1));
+    kern_return_t kr_rw = vm_protect(mach_task_self(),
+                                     page_start,
+                                     (vm_size_t)vm_page_size,
+                                     FALSE,
+                                     VM_PROT_READ | VM_PROT_WRITE);
+    kern_return_t kr_restore = KERN_SUCCESS;
+    if (kr_rw == KERN_SUCCESS) {
+        kr_restore = vm_protect(mach_task_self(),
+                                page_start,
+                                (vm_size_t)vm_page_size,
+                                FALSE,
+                                VM_PROT_READ | VM_PROT_EXECUTE);
+    }
 
     char line[640];
     snprintf(line, sizeof(line),
-             "REAL_BASE | img=%s | mh=0x%lx | slide=0x%lx | target=0x%lx | in_text=%d (0x%lx..0x%lx)\n",
+             "PROBE | img=%s | target=0x%lx | r=%d | insn0=0x%08x | rw_kr=%d | rx_kr=%d\n",
              name,
-             (unsigned long)text_base,
-             (unsigned long)slide,
              (unsigned long)target,
-             in_text,
-             (unsigned long)text_start,
-             (unsigned long)text_end);
+             readable,
+             insns[0],
+             (int)kr_rw,
+             (int)kr_restore);
     append_log(line);
-
-    uintptr_t start = target - 0x08;
-    const size_t word_count = 8; // 32 bytes: -8 .. +20
-    if (is_readable_addr(start, word_count * sizeof(uint32_t))) {
-        uint32_t words[8];
-        memcpy(words, (const void *)start, sizeof(words));
-        char insn_buf[256];
-        size_t pos = 0;
-        for (size_t i = 0; i < word_count && pos + 14 < sizeof(insn_buf); i++) {
-            intptr_t rel = (intptr_t)(start + i * 4) - (intptr_t)target;
-            pos += (size_t)snprintf(insn_buf + pos, sizeof(insn_buf) - pos,
-                                    "%+ld:0x%08x ", (long)rel, words[i]);
-        }
-        char out[400];
-        snprintf(out, sizeof(out), "REAL_INSN | target=0x%lx | %s\n",
-                 (unsigned long)target, insn_buf);
-        append_log(out);
-    }
 }
 
 static void check_image(const struct mach_header *mh, intptr_t slide) {
+    (void)slide;
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         if (_dyld_get_image_header(i) == mh) {
             const char *name = _dyld_get_image_name(i);
-            if (name != NULL && strstr(name, "UnityFramework") != NULL && mh->magic == MH_MAGIC_64) {
+            if (name != NULL && strstr(name, "UnityFramework") != NULL) {
                 pthread_mutex_lock(&g_lock);
-                if (!g_dumped_once) {
-                    g_dumped_once = 1;
+                if (!g_checked_once) {
+                    g_checked_once = 1;
                     pthread_mutex_unlock(&g_lock);
-                    inspect_unity((const struct mach_header_64 *)mh, slide, name);
+                    probe_target(mh, name);
                 } else {
                     pthread_mutex_unlock(&g_lock);
                 }
