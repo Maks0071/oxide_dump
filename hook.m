@@ -1,5 +1,5 @@
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -8,6 +8,7 @@
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_swizzled = 0;
+static IMP g_orig_alert_imp = NULL;
 
 static void append_log(const char *text) {
     pthread_mutex_lock(&g_lock);
@@ -24,55 +25,45 @@ static void append_log(const char *text) {
     pthread_mutex_unlock(&g_lock);
 }
 
-static void sanitize_text(NSString *str, char *out, size_t out_len) {
+static void copy_nsstring_safe(id obj, char *out, size_t out_len) {
     if (!out || out_len == 0) return;
     out[0] = '\0';
-    if (!str || ![str isKindOfClass:[NSString class]]) return;
+    if (!obj || obj == (id)kCFNull) return;
 
-    const char *raw = [str UTF8String];
+    const char *raw = NULL;
+    if ([obj isKindOfClass:[NSString class]]) {
+        raw = [(NSString *)obj UTF8String];
+    }
     if (!raw) return;
 
     size_t j = 0;
     for (size_t i = 0; raw[i] != '\0' && j + 1 < out_len; i++) {
         char c = raw[i];
-        if (c == '\n' || c == '\r') {
-            out[j++] = ' ';
-        } else {
-            out[j++] = c;
-        }
+        out[j++] = (c == '\n' || c == '\r') ? ' ' : c;
     }
     out[j] = '\0';
 }
 
-@interface UIAlertController (OxideHook)
-+ (instancetype)oxide_alertControllerWithTitle:(nullable NSString *)title
-                                       message:(nullable NSString *)message
-                                preferredStyle:(UIAlertControllerStyle)preferredStyle;
-@end
-
-@implementation UIAlertController (OxideHook)
-
-+ (instancetype)oxide_alertControllerWithTitle:(nullable NSString *)title
-                                       message:(nullable NSString *)message
-                                preferredStyle:(UIAlertControllerStyle)preferredStyle {
+static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInteger preferredStyle) {
     char t_buf[256];
     char m_buf[512];
-    sanitize_text(title, t_buf, sizeof(t_buf));
-    sanitize_text(message, m_buf, sizeof(m_buf));
+    copy_nsstring_safe(title, t_buf, sizeof(t_buf));
+    copy_nsstring_safe(message, m_buf, sizeof(m_buf));
 
     char line[832];
     snprintf(line, sizeof(line), "ALERT_SHOWN | style=%ld | title=\"%s\" | msg=\"%s\"\n",
              (long)preferredStyle, t_buf, m_buf);
     append_log(line);
 
-    return [self oxide_alertControllerWithTitle:title
-                                        message:message
-                                 preferredStyle:preferredStyle];
+    typedef id (*AlertFn)(id, SEL, id, id, NSInteger);
+    AlertFn orig_fn = (AlertFn)g_orig_alert_imp;
+    if (orig_fn != NULL) {
+        return orig_fn(self, _cmd, title, message, preferredStyle);
+    }
+    return nil;
 }
 
-@end
-
-static void install_alert_swizzle(void) {
+static void install_alert_hook(void) {
     pthread_mutex_lock(&g_lock);
     if (g_swizzled) {
         pthread_mutex_unlock(&g_lock);
@@ -81,26 +72,33 @@ static void install_alert_swizzle(void) {
     g_swizzled = 1;
     pthread_mutex_unlock(&g_lock);
 
-    Class cls = [UIAlertController class];
-    SEL orig_sel = @selector(alertControllerWithTitle:message:preferredStyle:);
-    SEL hook_sel = @selector(oxide_alertControllerWithTitle:message:preferredStyle:);
-
-    Method orig_method = class_getClassMethod(cls, orig_sel);
-    Method hook_method = class_getClassMethod(cls, hook_sel);
-
-    char status[256];
-    if (orig_method && hook_method) {
-        method_exchangeImplementations(orig_method, hook_method);
-        snprintf(status, sizeof(status), "ALERT_SWIZZLE_OK | cls=%s\n", class_getName(cls));
-    } else {
-        snprintf(status, sizeof(status), "ALERT_SWIZZLE_FAIL | orig=%p | hook=%p\n",
-                 (void *)orig_method, (void *)hook_method);
+    Class alert_cls = objc_getClass("UIAlertController");
+    if (!alert_cls) {
+        append_log("ALERT_HOOK_WAIT_CLASS\n");
+        return;
     }
-    append_log(status);
+
+    Class meta_cls = object_getClass(alert_cls);
+    SEL sel = @selector(alertControllerWithTitle:message:preferredStyle:);
+    Method m = class_getClassMethod(alert_cls, sel);
+    if (!meta_cls || !m) {
+        append_log("ALERT_HOOK_NO_METHOD\n");
+        return;
+    }
+
+    const char *types = method_getTypeEncoding(m);
+    IMP prev = class_replaceMethod(meta_cls, sel, (IMP)hooked_alert_with_title, types);
+    if (prev != NULL) {
+        g_orig_alert_imp = prev;
+        append_log("ALERT_HOOK_OK\n");
+    } else {
+        g_orig_alert_imp = method_getImplementation(m);
+        append_log("ALERT_HOOK_REPLACED_NEW\n");
+    }
 }
 
 __attribute__((constructor))
 static void dylib_entry(void) {
     append_log("DYLIB_CONSTRUCTOR_START\n");
-    install_alert_swizzle();
+    install_alert_hook();
 }
