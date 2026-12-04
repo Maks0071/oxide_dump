@@ -8,9 +8,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_swizzled = 0;
+static int g_env_dumped = 0;
 static IMP g_orig_alert_imp = NULL;
 
 static void append_log(const char *text) {
@@ -45,6 +47,67 @@ static void copy_nsstring_safe(id obj, char *out, size_t out_len) {
         out[j++] = (c == '\n' || c == '\r') ? ' ' : c;
     }
     out[j] = '\0';
+}
+
+static void dump_bundle_and_images(const char *tag) {
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr), "ENV_START | tag=%s\n", tag ? tag : "env");
+    append_log(hdr);
+
+    NSBundle *mainBundle = [NSBundle mainBundle];
+    NSString *bundlePath = [mainBundle bundlePath];
+    if (bundlePath) {
+        char b_line[600];
+        snprintf(b_line, sizeof(b_line), "  BUNDLE_PATH | %s\n", [bundlePath UTF8String]);
+        append_log(b_line);
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *fwPath = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
+        NSArray<NSString *> *fwItems = [fm contentsOfDirectoryAtPath:fwPath error:nil];
+        if (fwItems) {
+            char fhdr[128];
+            snprintf(fhdr, sizeof(fhdr), "  FRAMEWORKS_DIR | count=%lu\n", (unsigned long)[fwItems count]);
+            append_log(fhdr);
+            for (NSString *item in fwItems) {
+                char iline[384];
+                snprintf(iline, sizeof(iline), "    FW_ITEM | %s\n", [item UTF8String]);
+                append_log(iline);
+            }
+        }
+    }
+
+    uint32_t img_count = _dyld_image_count();
+    char ihdr[160];
+    snprintf(ihdr, sizeof(ihdr), "  DYLD_IMAGES | total=%u\n", img_count);
+    append_log(ihdr);
+
+    for (uint32_t i = 0; i < img_count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (strstr(name, "/System/Library/") == NULL && strstr(name, "/usr/lib/") == NULL) {
+            const struct mach_header *mh = _dyld_get_image_header(i);
+            char mline[640];
+            snprintf(mline, sizeof(mline), "    IMG[%u] | base=0x%lx | %s\n",
+                     i, (unsigned long)(uintptr_t)mh, name);
+            append_log(mline);
+        }
+    }
+
+    append_log("ENV_END\n");
+}
+
+static void *env_worker_thread(void *arg) {
+    (void)arg;
+    usleep(500000);
+    pthread_mutex_lock(&g_lock);
+    if (!g_env_dumped) {
+        g_env_dumped = 1;
+        pthread_mutex_unlock(&g_lock);
+        dump_bundle_and_images("after_500ms");
+    } else {
+        pthread_mutex_unlock(&g_lock);
+    }
+    return NULL;
 }
 
 static void dump_backtrace_on_alert(void) {
@@ -94,7 +157,8 @@ static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInt
              (long)preferredStyle, t_buf, m_buf);
     append_log(line);
 
-    if (strstr(m_buf, "security threat") != NULL || strstr(m_buf, "OXIDE") != NULL || strstr(t_buf, "LoadControl") != NULL) {
+    if (strstr(m_buf, "security threat") != NULL || strstr(m_buf, "OXIDE") != NULL) {
+        dump_bundle_and_images("on_security_alert");
         dump_backtrace_on_alert();
     }
 
@@ -144,4 +208,7 @@ __attribute__((constructor))
 static void dylib_entry(void) {
     append_log("DYLIB_CONSTRUCTOR_START\n");
     install_alert_hook();
+    pthread_t tid;
+    pthread_create(&tid, NULL, env_worker_thread, NULL);
+    pthread_detach(tid);
 }
