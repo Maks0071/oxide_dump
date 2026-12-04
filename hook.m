@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -8,7 +9,7 @@
 
 static const uintptr_t kInitOffset = 0x01b71518;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_logged_target = 0;
+static int g_dumped_segs = 0;
 
 static void append_log(const char *text) {
     pthread_mutex_lock(&g_lock);
@@ -25,54 +26,37 @@ static void append_log(const char *text) {
     pthread_mutex_unlock(&g_lock);
 }
 
-static int is_readable_addr(uintptr_t addr, size_t len) {
-    vm_address_t region_addr = (vm_address_t)addr;
-    vm_size_t region_size = 0;
-    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
-    vm_region_basic_info_data_64_t info;
-    mach_port_t object_name = MACH_PORT_NULL;
+static void log_segments(const struct mach_header_64 *mh, intptr_t slide, const char *name) {
+    uintptr_t base = (uintptr_t)mh + (uintptr_t)slide;
+    uintptr_t target = base + kInitOffset;
 
-    kern_return_t kr = vm_region_64(mach_task_self(),
-                                    &region_addr,
-                                    &region_size,
-                                    VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info,
-                                    &info_count,
-                                    &object_name);
-    if (kr != KERN_SUCCESS) return 0;
-    if (addr < region_addr) return 0;
-    if ((addr + len) > (region_addr + region_size)) return 0;
-    return (info.protection & VM_PROT_READ) != 0;
-}
+    char hdr_line[512];
+    snprintf(hdr_line, sizeof(hdr_line),
+             "UNITY_SEG_SCAN | img=%s | base=0x%lx | slide=0x%lx | target=0x%lx\n",
+             name, (unsigned long)base, (unsigned long)slide, (unsigned long)target);
+    append_log(hdr_line);
 
-static void dump_window(uintptr_t base, uintptr_t target) {
-    uintptr_t start = target - 0x10;
-    const size_t word_count = 12; // 48 bytes: -0x10 .. +0x1c
-    const size_t total_bytes = word_count * sizeof(uint32_t);
+    const uint8_t *cursor = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *cmd = (const struct load_command *)cursor;
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cursor;
+            uintptr_t seg_start = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+            uintptr_t seg_end = seg_start + (uintptr_t)seg->vmsize;
+            int hit = (target >= seg_start && target < seg_end) ? 1 : 0;
 
-    if (!is_readable_addr(start, total_bytes)) {
-        char err_line[256];
-        snprintf(err_line, sizeof(err_line), "WINDOW_UNREADABLE | base=0x%lx | target=0x%lx\n",
-                 (unsigned long)base, (unsigned long)target);
-        append_log(err_line);
-        return;
+            char seg_line[320];
+            snprintf(seg_line, sizeof(seg_line),
+                     "  SEG | %-16s | start=0x%lx | end=0x%lx | fileoff=0x%llx | hit=%d\n",
+                     seg->segname,
+                     (unsigned long)seg_start,
+                     (unsigned long)seg_end,
+                     (unsigned long long)seg->fileoff,
+                     hit);
+            append_log(seg_line);
+        }
+        cursor += cmd->cmdsize;
     }
-
-    uint32_t words[12];
-    memcpy(words, (const void *)start, total_bytes);
-
-    char hex_buf[256];
-    size_t pos = 0;
-    for (size_t i = 0; i < word_count && pos + 14 < sizeof(hex_buf); i++) {
-        intptr_t rel = (intptr_t)(start + i * 4) - (intptr_t)target;
-        pos += (size_t)snprintf(hex_buf + pos, sizeof(hex_buf) - pos,
-                                "%+ld:0x%08x ", (long)rel, words[i]);
-    }
-
-    char out[640];
-    snprintf(out, sizeof(out), "DUMP | base=0x%lx | target=0x%lx | %s\n",
-             (unsigned long)base, (unsigned long)target, hex_buf);
-    append_log(out);
 }
 
 static void check_image(const struct mach_header *mh, intptr_t slide) {
@@ -80,14 +64,12 @@ static void check_image(const struct mach_header *mh, intptr_t slide) {
     for (uint32_t i = 0; i < count; i++) {
         if (_dyld_get_image_header(i) == mh) {
             const char *name = _dyld_get_image_name(i);
-            if (name != NULL && strstr(name, "UnityFramework") != NULL) {
-                uintptr_t base = (uintptr_t)mh + (uintptr_t)slide;
-                uintptr_t target = base + kInitOffset;
+            if (name != NULL && strstr(name, "UnityFramework") != NULL && mh->magic == MH_MAGIC_64) {
                 pthread_mutex_lock(&g_lock);
-                if (!g_logged_target) {
-                    g_logged_target = 1;
+                if (!g_dumped_segs) {
+                    g_dumped_segs = 1;
                     pthread_mutex_unlock(&g_lock);
-                    dump_window(base, target);
+                    log_segments((const struct mach_header_64 *)mh, slide, name);
                 } else {
                     pthread_mutex_unlock(&g_lock);
                 }
