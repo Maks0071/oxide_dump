@@ -4,12 +4,14 @@
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <execinfo.h>
+#import <signal.h>
 #import <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static FILE *g_logFile = NULL;
 static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -75,7 +77,7 @@ static void dumpBacktraceLocked(const char *tag) {
     fflush(g_logFile);
 }
 
-static void logEventWithStack(const char *fmt, ...) {
+static void logEventWithStack(const char *tag, const char *fmt, ...) {
     pthread_mutex_lock(&g_logMutex);
     openDumpFileIfNeeded();
     if (g_logFile) {
@@ -85,68 +87,50 @@ static void logEventWithStack(const char *fmt, ...) {
         va_end(args);
         fputc('\n', g_logFile);
     }
-    dumpBacktraceLocked("STACK");
+    dumpBacktraceLocked(tag);
     pthread_mutex_unlock(&g_logMutex);
 }
 
-static id (*orig_alertControllerWithTitle)(id, SEL, NSString *, NSString *, NSInteger) = NULL;
-static id hook_alertControllerWithTitle(id self, SEL _cmd, NSString *title, NSString *message, NSInteger style) {
-    logEventWithStack("[UIAlertController] title='%s' | message='%s' | style=%ld",
-                      title ? [title UTF8String] : "",
-                      message ? [message UTF8String] : "",
-                      (long)style);
-    return orig_alertControllerWithTitle(self, _cmd, title, message, style);
+static void onSignalCaught(int sig, siginfo_t *info, void *uap) {
+    (void)uap;
+    uintptr_t faultAddr = info ? (uintptr_t)info->si_addr : 0;
+    logEventWithStack("SIGNAL", "[SIGNAL] sig=%d code=%d faultAddr=0x%llx",
+                      sig, info ? info->si_code : 0, (unsigned long long)faultAddr);
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
-static void (*orig_presentViewController)(id, SEL, id, BOOL, void (^)(void)) = NULL;
-static void hook_presentViewController(id self, SEL _cmd, id vc, BOOL animated, void (^completion)(void)) {
-    NSString *clsName = vc ? NSStringFromClass([vc class]) : @"nil";
-    Class alertCls = objc_getClass("UIAlertController");
-    if (alertCls && vc && [vc isKindOfClass:alertCls]) {
-        NSString *t = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("title"));
-        NSString *m = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("message"));
-        logEventWithStack("[PresentAlert] vc=%s title='%s' msg='%s'",
-                          [clsName UTF8String],
-                          t ? [t UTF8String] : "",
-                          m ? [m UTF8String] : "");
-    } else {
-        logEventWithStack("[PresentVC] vc=%s", [clsName UTF8String]);
+static void installSignalHandlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = onSignalCaught;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+
+    int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGSYS };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i) {
+        sigaction(sigs[i], &sa, NULL);
     }
-    orig_presentViewController(self, _cmd, vc, animated, completion);
-}
-
-static void (*orig_makeKeyAndVisible)(id, SEL) = NULL;
-static void hook_makeKeyAndVisible(id self, SEL _cmd) {
-    id rootVC = self ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("rootViewController")) : nil;
-    NSString *rootCls = rootVC ? NSStringFromClass([rootVC class]) : @"nil";
-    logEventWithStack("[UIWindow makeKeyAndVisible] win=%s rootVC=%s",
-                      self ? [NSStringFromClass([self class]) UTF8String] : "nil",
-                      [rootCls UTF8String]);
-    orig_makeKeyAndVisible(self, _cmd);
-}
-
-static void swizzleClassMethod(Class cls, SEL sel, IMP newImp, IMP *origImp) {
-    if (!cls || !sel) return;
-    Method m = class_getClassMethod(cls, sel);
-    if (!m) return;
-    *origImp = method_setImplementation(m, newImp);
-}
-
-static void swizzleInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *origImp) {
-    if (!cls || !sel) return;
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    *origImp = method_setImplementation(m, newImp);
 }
 
 __attribute__((used)) void custom_exit(int status) {
-    logEventWithStack("[EXIT] exit(%d) called!", status);
+    logEventWithStack("EXIT", "[EXIT] exit(%d) called!", status);
     exit(status);
 }
 
 __attribute__((used)) void custom__exit(int status) {
-    logEventWithStack("[_EXIT] _exit(%d) called!", status);
+    logEventWithStack("_EXIT", "[_EXIT] _exit(%d) called!", status);
     _exit(status);
+}
+
+__attribute__((used)) void custom_abort(void) {
+    logEventWithStack("ABORT", "[ABORT] abort() called!");
+    abort();
+}
+
+__attribute__((used)) int custom_raise(int sig) {
+    logEventWithStack("RAISE", "[RAISE] raise(%d) called!", sig);
+    return raise(sig);
 }
 
 struct interpose_s {
@@ -158,34 +142,12 @@ __attribute__((used, section("__DATA,__interpose")))
 static struct interpose_s interposers[] = {
     { (void *)custom_exit,  (void *)exit },
     { (void *)custom__exit, (void *)_exit },
+    { (void *)custom_abort, (void *)abort },
+    { (void *)custom_raise, (void *)raise },
 };
 
 __attribute__((constructor))
-static void initIntegrityTracer(void) {
-    pthread_mutex_lock(&g_logMutex);
-    openDumpFileIfNeeded();
-    if (g_logFile) {
-        fprintf(g_logFile, "[TRACER] installed UI & exit hooks\n");
-        fflush(g_logFile);
-    }
-    pthread_mutex_unlock(&g_logMutex);
-
-    Class alertCls = objc_getClass("UIAlertController");
-    Class vcCls    = objc_getClass("UIViewController");
-    Class winCls   = objc_getClass("UIWindow");
-
-    swizzleClassMethod(alertCls,
-                       @selector(alertControllerWithTitle:message:preferredStyle:),
-                       (IMP)hook_alertControllerWithTitle,
-                       (IMP *)&orig_alertControllerWithTitle);
-
-    swizzleInstanceMethod(vcCls,
-                          @selector(presentViewController:animated:completion:),
-                          (IMP)hook_presentViewController,
-                          (IMP *)&orig_presentViewController);
-
-    swizzleInstanceMethod(winCls,
-                          @selector(makeKeyAndVisible),
-                          (IMP)hook_makeKeyAndVisible,
-                          (IMP *)&orig_makeKeyAndVisible);
+static void initKillTracer(void) {
+    installSignalHandlers();
+    logEventWithStack("CTOR", "[KILL_TRACER] installed signal & kill hooks");
 }
