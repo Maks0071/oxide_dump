@@ -73,6 +73,7 @@ static NSMutableSet<NSString *> *g_dumpedClasses = nil;
 static uintptr_t g_unityBase = 0;
 static intptr_t  g_unitySlide = 0;
 static bool g_hookInstalled = false;
+static int  g_hitCount = 0;
 
 static inline bool isValidPtr(const void *p) {
     uintptr_t v = (uintptr_t)p;
@@ -104,6 +105,16 @@ static void openDumpFileIfNeeded(void) {
     if (!docDir) return;
     NSString *fullPath = [docDir stringByAppendingPathComponent:@"il2cpp_dump.txt"];
     g_logFile = fopen([fullPath UTF8String], "a");
+}
+
+static void logLine(const char *msg) {
+    pthread_mutex_lock(&g_logMutex);
+    openDumpFileIfNeeded();
+    if (g_logFile && msg) {
+        fputs(msg, g_logFile);
+        fflush(g_logFile);
+    }
+    pthread_mutex_unlock(&g_logMutex);
 }
 
 static bool isUnityImageName(const char *name) {
@@ -176,12 +187,29 @@ static void dumpClassSafe(void *klass) {
 
 static void hooked_ClassInit(void *klass) {
     pthread_mutex_lock(&g_logMutex);
-    dumpClassSafe(klass);
+    g_hitCount++;
+    int currentHit = g_hitCount;
     pthread_mutex_unlock(&g_logMutex);
+
+    if (currentHit <= 5) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "[HIT %d] enter klass=%p\n", currentHit, klass);
+        logLine(buf);
+    }
 
     if (orig_ClassInit) {
         orig_ClassInit(klass);
     }
+
+    if (currentHit <= 5) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "[HIT %d] after orig klass=%p\n", currentHit, klass);
+        logLine(buf);
+    }
+
+    pthread_mutex_lock(&g_logMutex);
+    dumpClassSafe(klass);
+    pthread_mutex_unlock(&g_logMutex);
 }
 
 static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **outOrig, int *outErr) {
@@ -283,13 +311,6 @@ static void onDyldImageAdded(const struct mach_header *mh, intptr_t slide) {
 
 __attribute__((constructor))
 static void initDumpHook(void) {
-    pthread_mutex_lock(&g_logMutex);
-    openDumpFileIfNeeded();
-    if (g_logFile) {
-        fprintf(g_logFile, "[CTOR] registered dyld image callback\n");
-        fflush(g_logFile);
-    }
-    pthread_mutex_unlock(&g_logMutex);
-
+    logLine("[CTOR] registered dyld image callback\n");
     _dyld_register_func_for_add_image(&onDyldImageAdded);
 }
