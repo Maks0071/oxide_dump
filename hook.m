@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <sys/mman.h>
