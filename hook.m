@@ -4,6 +4,7 @@
 #import <libkern/OSCacheControl.h>
 #import <sys/mman.h>
 #import <pthread.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -316,14 +317,18 @@ static void hooked_ClassInit(void *klass) {
     pthread_mutex_unlock(&g_logMutex);
 }
 
-static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **outOrig) {
+static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **outOrig, int *outErr) {
+    if (outErr) *outErr = 0;
     if (!targetAddr || !replacement || !outOrig) return false;
 
     const size_t patchSize = 16;
     void *trampoline = mmap(NULL, 4096,
                             PROT_READ | PROT_WRITE | PROT_EXEC,
                             MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (trampoline == MAP_FAILED) return false;
+    if (trampoline == MAP_FAILED) {
+        if (outErr) *outErr = errno;
+        return false;
+    }
 
     uint8_t *trampBytes = (uint8_t *)trampoline;
     memcpy(trampBytes, (const void *)targetAddr, patchSize);
@@ -337,6 +342,7 @@ static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **out
     uintptr_t pageStart = targetAddr & ~(uintptr_t)0x3FFF;
     size_t pageLen = (((targetAddr + patchSize) - pageStart) + 0x3FFF) & ~(size_t)0x3FFF;
     if (mprotect((void *)pageStart, pageLen, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        if (outErr) *outErr = errno;
         munmap(trampoline, 4096);
         return false;
     }
@@ -356,42 +362,38 @@ static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **out
 
 __attribute__((constructor))
 static void initDumpHook(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-        pthread_mutex_lock(&g_logMutex);
-        openDumpFileIfNeeded();
-        bool found = locateUnityFramework();
-        uintptr_t target = found ? ((uintptr_t)g_unitySlide + kAddr_Class_Init) : 0;
+    pthread_mutex_lock(&g_logMutex);
+    openDumpFileIfNeeded();
+    bool found = locateUnityFramework();
+    uintptr_t target = found ? ((uintptr_t)g_unitySlide + kAddr_Class_Init) : 0;
 
-        if (g_logFile) {
-            fprintf(g_logFile,
-                    "[INIT] found_UnityFramework=%d base=0x%llx slide=0x%llx target_ClassInit=0x%llx\n"
-                    "[ADDRS] SetupMethods=0x%llx SetupFields=0x%llx GetMethodFromName=0x%llx FromIl2CppType=0x%llx\n",
-                    found ? 1 : 0,
-                    (unsigned long long)g_unityBase,
-                    (unsigned long long)g_unitySlide,
-                    (unsigned long long)target,
-                    (unsigned long long)kAddr_SetupMethods,
-                    (unsigned long long)kAddr_SetupFields,
-                    (unsigned long long)kAddr_GetMethodFromName,
-                    (unsigned long long)kAddr_FromIl2CppType);
-            fflush(g_logFile);
-        }
+    if (g_logFile) {
+        fprintf(g_logFile,
+                "[INIT] found_UnityFramework=%d base=0x%llx slide=0x%llx target_ClassInit=0x%llx\n",
+                found ? 1 : 0,
+                (unsigned long long)g_unityBase,
+                (unsigned long long)g_unitySlide,
+                (unsigned long long)target);
+        fflush(g_logFile);
+    }
+
+    if (!found || target == 0) {
         pthread_mutex_unlock(&g_logMutex);
+        return;
+    }
 
-        if (!found || target == 0) return;
+    void *origPtr = NULL;
+    int hookErr = 0;
+    bool ok = installArm64Hook(target, (void *)&hooked_ClassInit, &origPtr, &hookErr);
 
-        void *origPtr = NULL;
-        if (!installArm64Hook(target, (void *)&hooked_ClassInit, &origPtr)) {
-            pthread_mutex_lock(&g_logMutex);
-            if (g_logFile) {
-                fprintf(g_logFile, "[ERR] installArm64Hook failed at 0x%llx\n",
-                        (unsigned long long)target);
-                fflush(g_logFile);
-            }
-            pthread_mutex_unlock(&g_logMutex);
-            return;
-        }
+    if (g_logFile) {
+        fprintf(g_logFile, "[HOOK] ok=%d errno=%d (%s) orig=%p\n",
+                ok ? 1 : 0, hookErr, strerror(hookErr), origPtr);
+        fflush(g_logFile);
+    }
+    pthread_mutex_unlock(&g_logMutex);
+
+    if (ok) {
         orig_ClassInit = (ClassInitFn)origPtr;
-    });
+    }
 }
