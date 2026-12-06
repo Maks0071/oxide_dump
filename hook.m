@@ -79,44 +79,14 @@ static inline bool isValidPtr(const void *p) {
     return v >= 0x100000000ULL && v <= 0x00007FFFFFFFFFFFULL;
 }
 
-static bool readU8(uintptr_t addr, uint8_t *outVal) {
-    if (!outVal || !isValidPtr((const void *)addr)) return false;
-    *outVal = *(const uint8_t *)addr;
-    return true;
-}
-
-static bool readU16(uintptr_t addr, uint16_t *outVal) {
-    if (!outVal || !isValidPtr((const void *)addr)) return false;
-    *outVal = *(const uint16_t *)addr;
-    return true;
-}
-
-static bool readU32(uintptr_t addr, uint32_t *outVal) {
-    if (!outVal || !isValidPtr((const void *)addr)) return false;
-    *outVal = *(const uint32_t *)addr;
-    return true;
-}
-
-static bool readI32(uintptr_t addr, int32_t *outVal) {
-    if (!outVal || !isValidPtr((const void *)addr)) return false;
-    *outVal = *(const int32_t *)addr;
-    return true;
-}
-
-static bool readPtr(uintptr_t addr, void **outVal) {
-    if (!outVal || !isValidPtr((const void *)addr)) return false;
-    *outVal = *(void *const *)addr;
-    return true;
-}
-
 static const char *safeCString(const void *p) {
     if (!isValidPtr(p)) return "";
     const char *s = (const char *)p;
-    for (int i = 0; i < 512; ++i) {
+    for (int i = 0; i < 256; ++i) {
         char c = s[i];
         if (c == '\0') return s;
         unsigned char uc = (unsigned char)c;
-        if (uc < 0x20 && uc != '\t' && uc != '\n' && uc != '\r') {
+        if (uc < 0x20 || uc > 0x7E) {
             return "";
         }
     }
@@ -138,37 +108,15 @@ static void openDumpFileIfNeeded(void) {
 
 static bool isUnityImageName(const char *name) {
     if (!name) return false;
-    return (strstr(name, "UnityFramework") != NULL) ||
-           (strstr(name, "Unity.framework") != NULL);
+    return (strstr(name, "UnityFramework") != NULL);
 }
 
-static void formatTypeInfo(void *typePtr, char *buf, size_t bufSize) {
-    if (!isValidPtr(typePtr)) {
-        snprintf(buf, bufSize, "null");
-        return;
-    }
-    uintptr_t t = (uintptr_t)typePtr;
-    uint32_t raw08 = 0;
-    uint8_t codeAlt = 0;
-    uint8_t byRef = 0;
-    readU32(t + kOff_Type_AttrsOrCode, &raw08);
-    readU8(t + kOff_Type_CodeAlt, &codeAlt);
-    readU8(t + kOff_Type_ByRef, &byRef);
-
-    uint32_t typeCode = (raw08 >> 16) & 0xff;
-    snprintf(buf, bufSize, "type@%p(code=0x%x/alt=0x%x,byref=%u)",
-             typePtr, typeCode, codeAlt, byRef);
-}
-
-static void dumpClassLocked(void *klass) {
+static void dumpClassSafe(void *klass) {
     if (!isValidPtr(klass)) return;
     uintptr_t k = (uintptr_t)klass;
 
-    void *namePtr = NULL;
-    void *nsPtr   = NULL;
-    readPtr(k + kOff_Klass_Name, &namePtr);
-    readPtr(k + kOff_Klass_Namespace, &nsPtr);
-
+    void *namePtr = *(void *const *)(k + kOff_Klass_Name);
+    void *nsPtr   = *(void *const *)(k + kOff_Klass_Namespace);
     const char *kName = safeCString(namePtr);
     const char *kNs   = safeCString(nsPtr);
     if (kName[0] == '\0') return;
@@ -185,128 +133,55 @@ static void dumpClassLocked(void *klass) {
     openDumpFileIfNeeded();
     if (!g_logFile) return;
 
-    void *parentPtr       = NULL;
-    void *genericPtr      = NULL;
-    void *staticFieldsPtr = NULL;
-    void *fieldsPtr       = NULL;
-    void *methodsPtr      = NULL;
-    void *interfacesPtr   = NULL;
-    int32_t valueTypeFlag = 0;
-    int32_t initState     = 0;
-    uint16_t methodCount  = 0;
-    uint16_t fieldCount   = 0;
-    uint16_t vtableCount  = 0;
-    uint16_t ifaceCount   = 0;
-    uint8_t flagsByte     = 0;
+    uint16_t methodCount = *(const uint16_t *)(k + kOff_Klass_MethodCount);
+    uint16_t fieldCount  = *(const uint16_t *)(k + kOff_Klass_FieldCount);
+    void *fieldsPtr      = *(void *const *)(k + kOff_Klass_Fields);
+    void *methodsPtr     = *(void *const *)(k + kOff_Klass_Methods);
 
-    readPtr(k + kOff_Klass_Parent, &parentPtr);
-    readPtr(k + kOff_Klass_GenericClass, &genericPtr);
-    readPtr(k + kOff_Klass_StaticFields, &staticFieldsPtr);
-    readPtr(k + kOff_Klass_Fields, &fieldsPtr);
-    readPtr(k + kOff_Klass_Methods, &methodsPtr);
-    readPtr(k + kOff_Klass_Interfaces, &interfacesPtr);
-    readI32(k + kOff_Klass_ValueTypeFlag, &valueTypeFlag);
-    readI32(k + kOff_Klass_InitState, &initState);
-    readU16(k + kOff_Klass_MethodCount, &methodCount);
-    readU16(k + kOff_Klass_FieldCount, &fieldCount);
-    readU16(k + kOff_Klass_VtableCount, &vtableCount);
-    readU16(k + kOff_Klass_InterfaceCount, &ifaceCount);
-    readU8(k + kOff_Klass_Flags, &flagsByte);
+    fprintf(g_logFile, "CLASS: %s (fields=%u, methods=%u)\n",
+            [fullClassStr UTF8String], fieldCount, methodCount);
 
-    const char *parentName = "";
-    if (isValidPtr(parentPtr)) {
-        void *pNamePtr = NULL;
-        readPtr((uintptr_t)parentPtr + kOff_Klass_Name, &pNamePtr);
-        parentName = safeCString(pNamePtr);
-    }
-
-    fprintf(g_logFile,
-            "============================================================\n"
-            "CLASS: %s\n"
-            "  klass=%p | parent=%s (%p) | generic=%p | static_fields=%p\n"
-            "  vt_flag=%d | init_state=%d | flags=0x%x | fields=%u | methods=%u | vtable=%u | ifaces=%u (%p)\n",
-            [fullClassStr UTF8String],
-            klass, parentName, parentPtr, genericPtr, staticFieldsPtr,
-            valueTypeFlag, initState, flagsByte,
-            fieldCount, methodCount, vtableCount, ifaceCount, interfacesPtr);
-
-    if (fieldCount > 0 && fieldCount < 8192 && isValidPtr(fieldsPtr)) {
-        fprintf(g_logFile, "  --- FIELDS (%u) ---\n", fieldCount);
+    if (fieldCount > 0 && fieldCount < 2048 && isValidPtr(fieldsPtr)) {
         uintptr_t fBase = (uintptr_t)fieldsPtr;
         for (uint16_t i = 0; i < fieldCount; ++i) {
             uintptr_t fAddr = fBase + (size_t)i * kSize_FieldInfo;
-            void *fNamePtr = NULL;
-            void *fTypePtr = NULL;
-            void *fParentPtr = NULL;
-            uint32_t fOffset = 0;
-
-            if (!readPtr(fAddr + kOff_Field_Name, &fNamePtr)) break;
-            readPtr(fAddr + kOff_Field_Type, &fTypePtr);
-            readPtr(fAddr + kOff_Field_Parent, &fParentPtr);
-            readU32(fAddr + kOff_Field_Offset, &fOffset);
-
+            void *fNamePtr = *(void *const *)(fAddr + kOff_Field_Name);
             const char *fName = safeCString(fNamePtr);
-            if (fName[0] == '\0') continue;
-
-            char typeBuf[128];
-            formatTypeInfo(fTypePtr, typeBuf, sizeof(typeBuf));
-
-            fprintf(g_logFile, "    [F:%u] %s | %s | off=+0x%x | parent=%p\n",
-                    i, fName, typeBuf, fOffset, fParentPtr);
+            if (fName[0] != '\0') {
+                fprintf(g_logFile, "  [F] %s\n", fName);
+            }
         }
     }
 
-    if (methodCount > 0 && methodCount < 8192 && isValidPtr(methodsPtr)) {
-        fprintf(g_logFile, "  --- METHODS (%u) ---\n", methodCount);
+    if (methodCount > 0 && methodCount < 2048 && isValidPtr(methodsPtr)) {
         uintptr_t mArr = (uintptr_t)methodsPtr;
         for (uint16_t j = 0; j < methodCount; ++j) {
-            void *mPtr = NULL;
-            if (!readPtr(mArr + (size_t)j * sizeof(void *), &mPtr)) continue;
+            void *mPtr = *(void *const *)(mArr + (size_t)j * sizeof(void *));
             if (!isValidPtr(mPtr)) continue;
-
             uintptr_t m = (uintptr_t)mPtr;
-            void *nativeFn = NULL;
-            void *mNamePtr = NULL;
-            void *mRetType = NULL;
-            uint16_t mFlags  = 0;
-            uint8_t pCount   = 0;
-
-            readPtr(m + kOff_Method_Ptr, &nativeFn);
-            readPtr(m + kOff_Method_Name, &mNamePtr);
-            readPtr(m + kOff_Method_ReturnType, &mRetType);
-            readU16(m + kOff_Method_Flags, &mFlags);
-            readU8(m + kOff_Method_ParamCount, &pCount);
-
+            void *nativeFn = *(void *const *)(m + kOff_Method_Ptr);
+            void *mNamePtr = *(void *const *)(m + kOff_Method_Name);
             const char *mName = safeCString(mNamePtr);
-            if (mName[0] == '\0') continue;
-
-            uintptr_t fnAddr = (uintptr_t)nativeFn;
-            uintptr_t rva = 0;
-            if (fnAddr != 0 && g_unityBase != 0 && fnAddr >= g_unityBase) {
-                rva = fnAddr - g_unityBase;
+            if (mName[0] != '\0') {
+                uintptr_t fnAddr = (uintptr_t)nativeFn;
+                uintptr_t rva = (fnAddr > g_unityBase) ? (fnAddr - g_unityBase) : 0;
+                fprintf(g_logFile, "  [M] %s -> rva=0x%llx\n",
+                        mName, (unsigned long long)rva);
             }
-
-            char retBuf[128];
-            formatTypeInfo(mRetType, retBuf, sizeof(retBuf));
-
-            fprintf(g_logFile, "    [M:%u] %s(params=%u, flags=0x%x) | ret=%s | ptr=%p | ~off=0x%llx\n",
-                    j, mName, pCount, mFlags, retBuf, nativeFn,
-                    (unsigned long long)rva);
         }
     }
 
-    fprintf(g_logFile, "\n");
     fflush(g_logFile);
 }
 
 static void hooked_ClassInit(void *klass) {
+    pthread_mutex_lock(&g_logMutex);
+    dumpClassSafe(klass);
+    pthread_mutex_unlock(&g_logMutex);
+
     if (orig_ClassInit) {
         orig_ClassInit(klass);
     }
-
-    pthread_mutex_lock(&g_logMutex);
-    dumpClassLocked(klass);
-    pthread_mutex_unlock(&g_logMutex);
 }
 
 static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **outOrig, int *outErr) {
