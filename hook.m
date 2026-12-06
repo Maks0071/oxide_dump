@@ -1,148 +1,394 @@
 #import <Foundation/Foundation.h>
-#include <dlfcn.h>
-#include <execinfo.h>
-#include <objc/message.h>
-#include <objc/runtime.h>
-#include <pthread.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <sys/mman.h>
+#import <pthread.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_set>
+#include <string>
 
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_swizzled = 0;
-static IMP g_orig_alert_imp = NULL;
+namespace {
 
-static void append_log(const char *text) {
-    if (!text) return;
-    pthread_mutex_lock(&g_lock);
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if ([paths count] > 0) {
-        NSString *filePath = [[paths firstObject] stringByAppendingPathComponent:@"oxide_il2cpp.log"];
-        FILE *fp = fopen([filePath UTF8String], "a");
-        if (fp != NULL) {
-            fputs(text, fp);
-            fflush(fp);
-            fclose(fp);
+// ============================================================================
+// АДРЕСИ ТА ФУНКЦІЇ З ТАБЛИЦІ (БАЗА UNITYFRAMEWORK)
+// ============================================================================
+constexpr uintptr_t kAddr_Class_Init          = 0x01b6da60; // Class::Init (void(Il2CppClass*))
+constexpr uintptr_t kAddr_SetupMethods        = 0x01b742a8; // SetupMethods
+constexpr uintptr_t kAddr_SetupMethodsWrapper = 0x01b72aa8; // SetupMethods потокобезпечний врапер
+constexpr uintptr_t kAddr_SetupFields         = 0x01b74ee0; // SetupFields
+constexpr uintptr_t kAddr_SetupFieldsWrapper  = 0x01b7248c; // SetupFields врапер
+constexpr uintptr_t kAddr_SetupFieldsIter     = 0x01b72404; // Ітератор полів (крок 0x38)
+constexpr uintptr_t kAddr_GetMethodFromName   = 0x01b72bec; // GetMethodFromName
+constexpr uintptr_t kAddr_FromIl2CppType      = 0x01b71c20; // Class::FromIl2CppType
+
+// ============================================================================
+// ЗМІЩЕННЯ СТРУКТУР (ARM64 / IL2CPP)
+// ============================================================================
+// Il2CppClass
+constexpr uintptr_t kOff_Klass_Name            = 0x10; // const char* (8 B)
+constexpr uintptr_t kOff_Klass_Namespace       = 0x18; // const char* (8 B)
+constexpr uintptr_t kOff_Klass_ValueTypeFlag   = 0x28; // int32_t (4 B)
+constexpr uintptr_t kOff_Klass_ElementType     = 0x40; // void* / element/base type (8 B)
+constexpr uintptr_t kOff_Klass_NullableClass   = 0x48; // Il2CppClass* (8 B)
+constexpr uintptr_t kOff_Klass_Parent          = 0x58; // Il2CppClass* (8 B)
+constexpr uintptr_t kOff_Klass_GenericClass    = 0x60; // void* (8 B)
+constexpr uintptr_t kOff_Klass_Fields          = 0x88; // FieldInfo* (крок 0x38 B)
+constexpr uintptr_t kOff_Klass_Methods         = 0x98; // MethodInfo** (крок 8 B)
+constexpr uintptr_t kOff_Klass_Interfaces      = 0xb0; // void* (записи по 0x10 B)
+constexpr uintptr_t kOff_Klass_StaticFields    = 0xb8; // void* (8 B)
+constexpr uintptr_t kOff_Klass_InitError       = 0xd8; // помилка ініціалізації
+constexpr uintptr_t kOff_Klass_InitState       = 0xe4; // int32_t стан ініціалізації
+constexpr uintptr_t kOff_Klass_Lock            = 0xe8; // лок
+constexpr uintptr_t kOff_Klass_MethodCount     = 0x120; // uint16_t (2 B)
+constexpr uintptr_t kOff_Klass_FieldCount      = 0x126; // uint16_t (2 B)
+constexpr uintptr_t kOff_Klass_VtableCount     = 0x12a; // uint16_t (2 B)
+constexpr uintptr_t kOff_Klass_InterfaceCount  = 0x12e; // uint16_t (2 B)
+constexpr uintptr_t kOff_Klass_ArrayRankOrFlag = 0x132; // uint8_t (1 B)
+constexpr uintptr_t kOff_Klass_Flags           = 0x135; // uint16_t / uint8_t прапорці
+constexpr uintptr_t kOff_Klass_Vtable          = 0x138; // слоти vtable (крок 0x10 B)
+
+// FieldInfo (розмір структури = 0x38 байтів / 7 * 8 B)
+constexpr size_t    kSize_FieldInfo        = 0x38;
+constexpr uintptr_t kOff_Field_Name        = 0x00; // const char* (8 B)
+constexpr uintptr_t kOff_Field_Type        = 0x08; // Il2CppType* (8 B)
+constexpr uintptr_t kOff_Field_Parent      = 0x10; // Il2CppClass* (8 B)
+constexpr uintptr_t kOff_Field_Internal18  = 0x18; // внутрішні поля 0x18..0x28
+constexpr uintptr_t kOff_Field_Internal20  = 0x20;
+constexpr uintptr_t kOff_Field_Internal28  = 0x28;
+constexpr uintptr_t kOff_Field_Offset      = 0x30; // uint32_t / int32_t (4 B)
+
+// MethodInfo (розмір структури = 0x58 байтів / 11 * 8 B)
+constexpr size_t    kSize_MethodInfo       = 0x58;
+constexpr uintptr_t kOff_Method_Ptr        = 0x10; // void* нативна функція (8 B)
+constexpr uintptr_t kOff_Method_Name       = 0x18; // const char* (8 B)
+constexpr uintptr_t kOff_Method_Klass      = 0x20; // Il2CppClass* (8 B)
+constexpr uintptr_t kOff_Method_ReturnType = 0x28; // Il2CppType* (8 B)
+constexpr uintptr_t kOff_Method_Params     = 0x30; // Il2CppType** (8 B)
+constexpr uintptr_t kOff_Method_Flags      = 0x4c; // uint16_t прапорці (2 B)
+constexpr uintptr_t kOff_Method_ParamCount = 0x52; // uint8_t кількість параметрів (1 B)
+
+// Il2CppType
+constexpr uintptr_t kOff_Type_AttrsOrCode  = 0x08; // uint32_t (>> 0x10 & 0xff)
+constexpr uintptr_t kOff_Type_CodeAlt      = 0x0a; // uint8_t / uint16_t
+constexpr uintptr_t kOff_Type_ByRef        = 0x0b; // uint8_t
+
+// ============================================================================
+// СТАН ТА СИНХРОНІЗАЦІЯ
+// ============================================================================
+using ClassInitFn = void (*)(void* klass);
+static ClassInitFn orig_ClassInit = nullptr;
+
+static FILE* g_logFile = nullptr;
+static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<std::string> g_dumpedClasses;
+static uintptr_t g_unityBase = 0;
+static intptr_t  g_unitySlide = 0;
+
+static inline bool isValidPtr(const void* p) {
+    uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    // Стандартний діапазон 64-бітних користувацьких вказівників iOS arm64
+    return v >= 0x100000000ULL && v <= 0x00007FFFFFFFFFFFULL;
+}
+
+template <typename T>
+static bool safeRead(uintptr_t addr, T* outVal) {
+    if (!outVal || !isValidPtr(reinterpret_cast<const void*>(addr))) {
+        return false;
+    }
+    *outVal = *reinterpret_cast<const T*>(addr);
+    return true;
+}
+
+static const char* safeCString(const void* p) {
+    if (!isValidPtr(p)) return "";
+    const char* s = reinterpret_cast<const char*>(p);
+    for (int i = 0; i < 512; ++i) {
+        char c = s[i];
+        if (c == '\0') return s;
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 && uc != '\t' && uc != '\n' && uc != '\r') {
+            return "";
         }
     }
-    pthread_mutex_unlock(&g_lock);
+    return "";
 }
 
-static void copy_nsstring_safe(id obj, char *out, size_t out_len) {
-    if (!out || out_len == 0) return;
-    out[0] = '\0';
-    if (!obj || obj == (id)kCFNull) return;
-
-    const char *raw = NULL;
-    if ([obj isKindOfClass:[NSString class]]) {
-        raw = [(NSString *)obj UTF8String];
-    }
-    if (!raw) return;
-
-    size_t j = 0;
-    for (size_t i = 0; raw[i] != '\0' && j + 1 < out_len; i++) {
-        char c = raw[i];
-        out[j++] = (c == '\n' || c == '\r') ? ' ' : c;
-    }
-    out[j] = '\0';
+static void openDumpFileIfNeeded() {
+    if (g_logFile) return;
+    NSArray<NSString*>* paths = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString* docDir = [paths firstObject];
+    if (!docDir) return;
+    NSString* fullPath = [docDir stringByAppendingPathComponent:@"il2cpp_dump.txt"];
+    g_logFile = fopen([fullPath UTF8String], "a");
 }
 
-static void dump_backtrace_tag(const char *tag) {
-    void *frames[32] = {0};
-    int count = backtrace(frames, 32);
-
-    char hdr[192];
-    snprintf(hdr, sizeof(hdr), "BT_START | tag=%s | frames=%d\n", tag ? tag : "bt", count);
-    append_log(hdr);
-
-    for (int i = 0; i < count; i++) {
-        uintptr_t addr = (uintptr_t)frames[i];
-        Dl_info info;
-        memset(&info, 0, sizeof(info));
-        int ok = dladdr(frames[i], &info);
-
-        const char *fname = (ok && info.dli_fname) ? info.dli_fname : "?";
-        const char *short_name = strrchr(fname, '/');
-        short_name = short_name ? (short_name + 1) : fname;
-
-        uintptr_t base = (ok && info.dli_fbase) ? (uintptr_t)info.dli_fbase : 0;
-        uintptr_t off = (base != 0 && addr >= base) ? (addr - base) : 0;
-        const char *sname = (ok && info.dli_sname && info.dli_sname[0] != '\0') ? info.dli_sname : "-";
-
-        char line[512];
-        snprintf(line, sizeof(line),
-                 "  BT[%02d] | mod=%s | addr=0x%lx | base=0x%lx | off=0x%lx | sym=%s\n",
-                 i,
-                 short_name,
-                 (unsigned long)addr,
-                 (unsigned long)base,
-                 (unsigned long)off,
-                 sname);
-        append_log(line);
+static bool locateUnityFramework() {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        const char* name = _dyld_get_image_name(i);
+        if (name && strstr(name, "UnityFramework") != nullptr) {
+            const struct mach_header_64* hdr =
+                reinterpret_cast<const struct mach_header_64*>(_dyld_get_image_header(i));
+            g_unitySlide = _dyld_get_image_vmaddr_slide(i);
+            g_unityBase  = reinterpret_cast<uintptr_t>(hdr);
+            return true;
+        }
     }
-    append_log("BT_END\n");
+    return false;
 }
 
-static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInteger preferredStyle) {
-    char t_buf[256];
-    char m_buf[512];
-    copy_nsstring_safe(title, t_buf, sizeof(t_buf));
-    copy_nsstring_safe(message, m_buf, sizeof(m_buf));
-
-    char line[832];
-    snprintf(line, sizeof(line), "ALERT_SHOWN | style=%ld | title=\"%s\" | msg=\"%s\"\n",
-             (long)preferredStyle, t_buf, m_buf);
-    append_log(line);
-
-    if (strstr(m_buf, "security threat") != NULL) {
-        dump_backtrace_tag("security_alert");
-    }
-
-    typedef id (*AlertFn)(id, SEL, id, id, NSInteger);
-    AlertFn orig_fn = (AlertFn)g_orig_alert_imp;
-    if (orig_fn != NULL) {
-        return orig_fn(self, _cmd, title, message, preferredStyle);
-    }
-    return nil;
-}
-
-static void install_alert_hook(void) {
-    pthread_mutex_lock(&g_lock);
-    if (g_swizzled) {
-        pthread_mutex_unlock(&g_lock);
+static void formatTypeInfo(void* typePtr, char* buf, size_t bufSize) {
+    if (!isValidPtr(typePtr)) {
+        snprintf(buf, bufSize, "null");
         return;
     }
-    g_swizzled = 1;
-    pthread_mutex_unlock(&g_lock);
+    uintptr_t t = reinterpret_cast<uintptr_t>(typePtr);
+    uint32_t raw08 = 0;
+    uint8_t codeAlt = 0;
+    uint8_t byRef = 0;
+    safeRead<uint32_t>(t + kOff_Type_AttrsOrCode, &raw08);
+    safeRead<uint8_t>(t + kOff_Type_CodeAlt, &codeAlt);
+    safeRead<uint8_t>(t + kOff_Type_ByRef, &byRef);
 
-    Class alert_cls = objc_getClass("UIAlertController");
-    if (!alert_cls) {
-        append_log("ALERT_HOOK_WAIT_CLASS\n");
+    uint32_t typeCode = (raw08 >> 16) & 0xff;
+    snprintf(buf, bufSize, "type@%p(code=0x%x/alt=0x%x,byref=%u)",
+             typePtr, typeCode, codeAlt, byRef);
+}
+
+static void dumpClassLocked(void* klass) {
+    if (!isValidPtr(klass)) return;
+    uintptr_t k = reinterpret_cast<uintptr_t>(klass);
+
+    void* namePtr = nullptr;
+    void* nsPtr   = nullptr;
+    safeRead<void*>(k + kOff_Klass_Name, &namePtr);
+    safeRead<void*>(k + kOff_Klass_Namespace, &nsPtr);
+
+    const char* kName = safeCString(namePtr);
+    const char* kNs   = safeCString(nsPtr);
+    if (kName[0] == '\0') return;
+
+    std::string fullClassName = std::string(kNs) + (kNs[0] ? "." : "") + std::string(kName);
+    if (g_dumpedClasses.find(fullClassName) != g_dumpedClasses.end()) {
         return;
     }
+    g_dumpedClasses.insert(fullClassName);
 
-    Class meta_cls = object_getClass(alert_cls);
-    SEL sel = @selector(alertControllerWithTitle:message:preferredStyle:);
-    Method m = class_getClassMethod(alert_cls, sel);
-    if (!meta_cls || !m) {
-        append_log("ALERT_HOOK_NO_METHOD\n");
-        return;
+    openDumpFileIfNeeded();
+    if (!g_logFile) return;
+
+    // Зчитування полів Il2CppClass
+    void* parentPtr       = nullptr;
+    void* genericPtr      = nullptr;
+    void* staticFieldsPtr = nullptr;
+    void* fieldsPtr       = nullptr;
+    void* methodsPtr      = nullptr;
+    void* interfacesPtr   = nullptr;
+    int32_t valueTypeFlag = 0;
+    int32_t initState     = 0;
+    uint16_t methodCount  = 0;
+    uint16_t fieldCount   = 0;
+    uint16_t vtableCount  = 0;
+    uint16_t ifaceCount   = 0;
+    uint8_t flagsByte     = 0;
+
+    safeRead<void*>(k + kOff_Klass_Parent, &parentPtr);
+    safeRead<void*>(k + kOff_Klass_GenericClass, &genericPtr);
+    safeRead<void*>(k + kOff_Klass_StaticFields, &staticFieldsPtr);
+    safeRead<void*>(k + kOff_Klass_Fields, &fieldsPtr);
+    safeRead<void*>(k + kOff_Klass_Methods, &methodsPtr);
+    safeRead<void*>(k + kOff_Klass_Interfaces, &interfacesPtr);
+    safeRead<int32_t>(k + kOff_Klass_ValueTypeFlag, &valueTypeFlag);
+    safeRead<int32_t>(k + kOff_Klass_InitState, &initState);
+    safeRead<uint16_t>(k + kOff_Klass_MethodCount, &methodCount);
+    safeRead<uint16_t>(k + kOff_Klass_FieldCount, &fieldCount);
+    safeRead<uint16_t>(k + kOff_Klass_VtableCount, &vtableCount);
+    safeRead<uint16_t>(k + kOff_Klass_InterfaceCount, &ifaceCount);
+    safeRead<uint8_t>(k + kOff_Klass_Flags, &flagsByte);
+
+    const char* parentName = "";
+    if (isValidPtr(parentPtr)) {
+        void* pNamePtr = nullptr;
+        safeRead<void*>(reinterpret_cast<uintptr_t>(parentPtr) + kOff_Klass_Name, &pNamePtr);
+        parentName = safeCString(pNamePtr);
     }
 
-    const char *types = method_getTypeEncoding(m);
-    IMP prev = class_replaceMethod(meta_cls, sel, (IMP)hooked_alert_with_title, types);
-    if (prev != NULL) {
-        g_orig_alert_imp = prev;
-        append_log("ALERT_HOOK_OK\n");
-    } else {
-        g_orig_alert_imp = method_getImplementation(m);
-        append_log("ALERT_HOOK_REPLACED_NEW\n");
+    fprintf(g_logFile,
+            "============================================================\n"
+            "CLASS: %s\n"
+            "  klass=%p | parent=%s (%p) | generic=%p | static_fields=%p\n"
+            "  vt_flag=%d | init_state=%d | flags=0x%x | fields=%u | methods=%u | vtable=%u | ifaces=%u (%p)\n",
+            fullClassName.c_str(),
+            klass, parentName, parentPtr, genericPtr, staticFieldsPtr,
+            valueTypeFlag, initState, flagsByte,
+            fieldCount, methodCount, vtableCount, ifaceCount, interfacesPtr);
+
+    // Поля (FieldInfo, крок 0x38)
+    if (fieldCount > 0 && fieldCount < 8192 && isValidPtr(fieldsPtr)) {
+        fprintf(g_logFile, "  --- FIELDS (%u) ---\n", fieldCount);
+        uintptr_t fBase = reinterpret_cast<uintptr_t>(fieldsPtr);
+        for (uint16_t i = 0; i < fieldCount; ++i) {
+            uintptr_t fAddr = fBase + static_cast<size_t>(i) * kSize_FieldInfo;
+            void* fNamePtr = nullptr;
+            void* fTypePtr = nullptr;
+            void* fParentPtr = nullptr;
+            uint32_t fOffset = 0;
+
+            if (!safeRead<void*>(fAddr + kOff_Field_Name, &fNamePtr)) break;
+            safeRead<void*>(fAddr + kOff_Field_Type, &fTypePtr);
+            safeRead<void*>(fAddr + kOff_Field_Parent, &fParentPtr);
+            safeRead<uint32_t>(fAddr + kOff_Field_Offset, &fOffset);
+
+            const char* fName = safeCString(fNamePtr);
+            if (fName[0] == '\0') continue;
+
+            char typeBuf[128];
+            formatTypeInfo(fTypePtr, typeBuf, sizeof(typeBuf));
+
+            fprintf(g_logFile, "    [F:%u] %s | %s | off=+0x%x | parent=%p\n",
+                    i, fName, typeBuf, fOffset, fParentPtr);
+        }
     }
+
+    // Методи (MethodInfo**, кожен елемент 0x58 байтів)
+    if (methodCount > 0 && methodCount < 8192 && isValidPtr(methodsPtr)) {
+        fprintf(g_logFile, "  --- METHODS (%u) ---\n", methodCount);
+        uintptr_t mArr = reinterpret_cast<uintptr_t>(methodsPtr);
+        for (uint16_t j = 0; j < methodCount; ++j) {
+            void* mPtr = nullptr;
+            if (!safeRead<void*>(mArr + static_cast<size_t>(j) * sizeof(void*), &mPtr)) continue;
+            if (!isValidPtr(mPtr)) continue;
+
+            uintptr_t m = reinterpret_cast<uintptr_t>(mPtr);
+            void* nativeFn = nullptr;
+            void* mNamePtr = nullptr;
+            void* mRetType = nullptr;
+            uint16_t mFlags  = 0;
+            uint8_t pCount   = 0;
+
+            safeRead<void*>(m + kOff_Method_Ptr, &nativeFn);
+            safeRead<void*>(m + kOff_Method_Name, &mNamePtr);
+            safeRead<void*>(m + kOff_Method_ReturnType, &mRetType);
+            safeRead<uint16_t>(m + kOff_Method_Flags, &mFlags);
+            safeRead<uint8_t>(m + kOff_Method_ParamCount, &pCount);
+
+            const char* mName = safeCString(mNamePtr);
+            if (mName[0] == '\0') continue;
+
+            uintptr_t fnAddr = reinterpret_cast<uintptr_t>(nativeFn);
+            uintptr_t rva = 0;
+            if (fnAddr != 0 && g_unityBase != 0) {
+                // Орієнтовний зсув відносно бази UnityFramework у пам'яті
+                rva = (fnAddr >= g_unityBase) ? (fnAddr - g_unityBase) : 0;
+            }
+
+            char retBuf[128];
+            formatTypeInfo(mRetType, retBuf, sizeof(retBuf));
+
+            fprintf(g_logFile, "    [M:%u] %s(params=%u, flags=0x%x) | ret=%s | ptr=%p | ~off=0x%llx\n",
+                    j, mName, pCount, mFlags, retBuf, nativeFn,
+                    static_cast<unsigned long long>(rva));
+        }
+    }
+
+    fprintf(g_logFile, "\n");
+    fflush(g_logFile);
+}
+
+static void hooked_ClassInit(void* klass) {
+    if (orig_ClassInit) {
+        orig_ClassInit(klass);
+    }
+
+    pthread_mutex_lock(&g_logMutex);
+    dumpClassLocked(klass);
+    pthread_mutex_unlock(&g_logMutex);
+}
+
+static bool installArm64Hook(uintptr_t targetAddr, void* replacement, void** outOrig) {
+    if (!targetAddr || !replacement || !outOrig) return false;
+
+    const size_t patchSize = 16; // 4 інструкції arm64 по 4 байти
+    void* trampoline = mmap(nullptr, 4096,
+                            PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (trampoline == MAP_FAILED) return false;
+
+    uint8_t* trampBytes = reinterpret_cast<uint8_t*>(trampoline);
+    memcpy(trampBytes, reinterpret_cast<const void*>(targetAddr), patchSize);
+
+    uintptr_t resumeAddr = targetAddr + patchSize;
+    uint32_t* trampTail = reinterpret_cast<uint32_t*>(trampBytes + patchSize);
+    trampTail[0] = 0x58000050; // LDR X16, #8
+    trampTail[1] = 0xD61F0200; // BR X16
+    *reinterpret_cast<uintptr_t*>(trampTail + 2) = resumeAddr;
+
+    uintptr_t pageStart = targetAddr & ~static_cast<uintptr_t>(0x3FFF);
+    size_t pageLen = (((targetAddr + patchSize) - pageStart) + 0x3FFF) & ~static_cast<size_t>(0x3FFF);
+    if (mprotect(reinterpret_cast<void*>(pageStart), pageLen, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        munmap(trampoline, 4096);
+        return false;
+    }
+
+    uint32_t* patchWords = reinterpret_cast<uint32_t*>(targetAddr);
+    patchWords[0] = 0x58000050; // LDR X16, #8
+    patchWords[1] = 0xD61F0200; // BR X16
+    *reinterpret_cast<uintptr_t*>(patchWords + 2) = reinterpret_cast<uintptr_t>(replacement);
+
+    mprotect(reinterpret_cast<void*>(pageStart), pageLen, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache(reinterpret_cast<char*>(pageStart),
+                          reinterpret_cast<char*>(pageStart + pageLen));
+    __builtin___clear_cache(reinterpret_cast<char*>(trampBytes),
+                          reinterpret_cast<char*>(trampBytes + 128));
+
+    *outOrig = trampoline;
+    return true;
 }
 
 __attribute__((constructor))
-static void dylib_entry(void) {
-    append_log("DYLIB_CONSTRUCTOR_START\n");
-    install_alert_hook();
+static void initDumpHook() {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        pthread_mutex_lock(&g_logMutex);
+        openDumpFileIfNeeded();
+        bool found = locateUnityFramework();
+        uintptr_t target = found ? (static_cast<uintptr_t>(g_unitySlide) + kAddr_Class_Init) : 0;
+
+        if (g_logFile) {
+            fprintf(g_logFile,
+                    "[INIT] found_UnityFramework=%d base=0x%llx slide=0x%llx target_ClassInit=0x%llx\n"
+                    "[ADDRS] SetupMethods=0x%llx SetupFields=0x%llx GetMethodFromName=0x%llx FromIl2CppType=0x%llx\n",
+                    found ? 1 : 0,
+                    static_cast<unsigned long long>(g_unityBase),
+                    static_cast<unsigned long long>(g_unitySlide),
+                    static_cast<unsigned long long>(target),
+                    static_cast<unsigned long long>(kAddr_SetupMethods),
+                    static_cast<unsigned long long>(kAddr_SetupFields),
+                    static_cast<unsigned long long>(kAddr_GetMethodFromName),
+                    static_cast<unsigned long long>(kAddr_FromIl2CppType));
+            fflush(g_logFile);
+        }
+        pthread_mutex_unlock(&g_logMutex);
+
+        if (!found || target == 0) return;
+
+        void* origPtr = nullptr;
+        if (!installArm64Hook(target, reinterpret_cast<void*>(&hooked_ClassInit), &origPtr)) {
+            pthread_mutex_lock(&g_logMutex);
+            if (g_logFile) {
+                fprintf(g_logFile, "[ERR] installArm64Hook failed at 0x%llx\n",
+                        static_cast<unsigned long long>(target));
+                fflush(g_logFile);
+            }
+            pthread_mutex_unlock(&g_logMutex);
+            return;
+        }
+        orig_ClassInit = reinterpret_cast<ClassInitFn>(origPtr);
+    });
 }
+
+} // namespace
