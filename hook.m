@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <libkern/OSCacheControl.h>
 #import <sys/mman.h>
 #import <pthread.h>
 #include <stdint.h>
@@ -346,8 +347,8 @@ static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **out
     *(uintptr_t *)(patchWords + 2) = (uintptr_t)replacement;
 
     mprotect((void *)pageStart, pageLen, PROT_READ | PROT_EXEC);
-    __builtin___clear_cache((char *)pageStart, (char *)(pageStart + pageLen));
-    __builtin___clear_cache((char *)trampBytes, (char *)(trampBytes + 128));
+    sys_icache_invalidate((void *)pageStart, pageLen);
+    sys_icache_invalidate(trampBytes, 128);
 
     *outOrig = trampoline;
     return true;
