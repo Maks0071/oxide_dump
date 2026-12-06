@@ -72,6 +72,7 @@ static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet<NSString *> *g_dumpedClasses = nil;
 static uintptr_t g_unityBase = 0;
 static intptr_t  g_unitySlide = 0;
+static bool g_hookInstalled = false;
 
 static inline bool isValidPtr(const void *p) {
     uintptr_t v = (uintptr_t)p;
@@ -135,19 +136,10 @@ static void openDumpFileIfNeeded(void) {
     g_logFile = fopen([fullPath UTF8String], "a");
 }
 
-static bool locateUnityFramework(void) {
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; ++i) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "UnityFramework") != NULL) {
-            const struct mach_header_64 *hdr =
-                (const struct mach_header_64 *)_dyld_get_image_header(i);
-            g_unitySlide = _dyld_get_image_vmaddr_slide(i);
-            g_unityBase  = (uintptr_t)hdr;
-            return true;
-        }
-    }
-    return false;
+static bool isUnityImageName(const char *name) {
+    if (!name) return false;
+    return (strstr(name, "UnityFramework") != NULL) ||
+           (strstr(name, "Unity.framework") != NULL);
 }
 
 static void formatTypeInfo(void *typePtr, char *buf, size_t bufSize) {
@@ -360,26 +352,29 @@ static bool installArm64Hook(uintptr_t targetAddr, void *replacement, void **out
     return true;
 }
 
-__attribute__((constructor))
-static void initDumpHook(void) {
+static void tryAttachToUnity(const struct mach_header *mh, intptr_t slide, const char *imgName) {
+    if (!isUnityImageName(imgName)) return;
+
     pthread_mutex_lock(&g_logMutex);
     openDumpFileIfNeeded();
-    bool found = locateUnityFramework();
-    uintptr_t target = found ? ((uintptr_t)g_unitySlide + kAddr_Class_Init) : 0;
+
+    if (g_hookInstalled) {
+        pthread_mutex_unlock(&g_logMutex);
+        return;
+    }
+
+    g_unityBase  = (uintptr_t)mh;
+    g_unitySlide = slide;
+    uintptr_t target = (uintptr_t)g_unitySlide + kAddr_Class_Init;
 
     if (g_logFile) {
         fprintf(g_logFile,
-                "[INIT] found_UnityFramework=%d base=0x%llx slide=0x%llx target_ClassInit=0x%llx\n",
-                found ? 1 : 0,
+                "[INIT] found_UnityFramework=1 img=%s base=0x%llx slide=0x%llx target_ClassInit=0x%llx\n",
+                imgName ? imgName : "unknown",
                 (unsigned long long)g_unityBase,
                 (unsigned long long)g_unitySlide,
                 (unsigned long long)target);
         fflush(g_logFile);
-    }
-
-    if (!found || target == 0) {
-        pthread_mutex_unlock(&g_logMutex);
-        return;
     }
 
     void *origPtr = NULL;
@@ -391,9 +386,35 @@ static void initDumpHook(void) {
                 ok ? 1 : 0, hookErr, strerror(hookErr), origPtr);
         fflush(g_logFile);
     }
-    pthread_mutex_unlock(&g_logMutex);
 
     if (ok) {
         orig_ClassInit = (ClassInitFn)origPtr;
+        g_hookInstalled = true;
     }
+
+    pthread_mutex_unlock(&g_logMutex);
+}
+
+static void onDyldImageAdded(const struct mach_header *mh, intptr_t slide) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        if (_dyld_get_image_header(i) == mh) {
+            tryAttachToUnity(mh, slide, _dyld_get_image_name(i));
+            return;
+        }
+    }
+    tryAttachToUnity(mh, slide, NULL);
+}
+
+__attribute__((constructor))
+static void initDumpHook(void) {
+    pthread_mutex_lock(&g_logMutex);
+    openDumpFileIfNeeded();
+    if (g_logFile) {
+        fprintf(g_logFile, "[CTOR] registered dyld image callback\n");
+        fflush(g_logFile);
+    }
+    pthread_mutex_unlock(&g_logMutex);
+
+    _dyld_register_func_for_add_image(&onDyldImageAdded);
 }
