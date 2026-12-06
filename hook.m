@@ -1,6 +1,6 @@
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <execinfo.h>
@@ -33,7 +33,6 @@ static void updateUnityBounds(void) {
         const char *name = _dyld_get_image_name(i);
         if (name && strstr(name, "UnityFramework") != NULL) {
             g_unityBase = (uintptr_t)_dyld_get_image_header(i);
-            // Беремо запас 128 МБ для фільтрації адрес належності до UnityFramework
             g_unityEnd  = g_unityBase + 0x08000000ULL;
             break;
         }
@@ -90,9 +89,8 @@ static void logEventWithStack(const char *fmt, ...) {
     pthread_mutex_unlock(&g_logMutex);
 }
 
-// Перехоплення UIAlertController (+alertControllerWithTitle:message:preferredStyle:)
-static id (*orig_alertControllerWithTitle)(id, SEL, NSString *, NSString *, UIAlertControllerStyle) = NULL;
-static id hook_alertControllerWithTitle(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
+static id (*orig_alertControllerWithTitle)(id, SEL, NSString *, NSString *, NSInteger) = NULL;
+static id hook_alertControllerWithTitle(id self, SEL _cmd, NSString *title, NSString *message, NSInteger style) {
     logEventWithStack("[UIAlertController] title='%s' | message='%s' | style=%ld",
                       title ? [title UTF8String] : "",
                       message ? [message UTF8String] : "",
@@ -100,47 +98,47 @@ static id hook_alertControllerWithTitle(id self, SEL _cmd, NSString *title, NSSt
     return orig_alertControllerWithTitle(self, _cmd, title, message, style);
 }
 
-// Перехоплення UIViewController (-presentViewController:animated:completion:)
-static void (*orig_presentViewController)(id, SEL, UIViewController *, BOOL, void (^)(void)) = NULL;
-static void hook_presentViewController(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
-    NSString *clsName = NSStringFromClass([vc class]);
-    if ([vc isKindOfClass:[UIAlertController class]]) {
-        UIAlertController *ac = (UIAlertController *)vc;
+static void (*orig_presentViewController)(id, SEL, id, BOOL, void (^)(void)) = NULL;
+static void hook_presentViewController(id self, SEL _cmd, id vc, BOOL animated, void (^completion)(void)) {
+    NSString *clsName = vc ? NSStringFromClass([vc class]) : @"nil";
+    Class alertCls = objc_getClass("UIAlertController");
+    if (alertCls && vc && [vc isKindOfClass:alertCls]) {
+        NSString *t = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("title"));
+        NSString *m = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("message"));
         logEventWithStack("[PresentAlert] vc=%s title='%s' msg='%s'",
                           [clsName UTF8String],
-                          ac.title ? [ac.title UTF8String] : "",
-                          ac.message ? [ac.message UTF8String] : "");
+                          t ? [t UTF8String] : "",
+                          m ? [m UTF8String] : "");
     } else {
-        logEventWithStack("[PresentVC] vc=%s", clsName ? [clsName UTF8String] : "?");
+        logEventWithStack("[PresentVC] vc=%s", [clsName UTF8String]);
     }
     orig_presentViewController(self, _cmd, vc, animated, completion);
 }
 
-// Перехоплення додавання вью / вікон (якщо вікно кастомне на UIView, а не UIAlertController)
 static void (*orig_makeKeyAndVisible)(id, SEL) = NULL;
 static void hook_makeKeyAndVisible(id self, SEL _cmd) {
-    UIWindow *win = (UIWindow *)self;
-    NSString *rootCls = win.rootViewController ? NSStringFromClass([win.rootViewController class]) : @"nil";
+    id rootVC = self ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("rootViewController")) : nil;
+    NSString *rootCls = rootVC ? NSStringFromClass([rootVC class]) : @"nil";
     logEventWithStack("[UIWindow makeKeyAndVisible] win=%s rootVC=%s",
-                      [NSStringFromClass([win class]) UTF8String],
+                      self ? [NSStringFromClass([self class]) UTF8String] : "nil",
                       [rootCls UTF8String]);
     orig_makeKeyAndVisible(self, _cmd);
 }
 
-// Перехоплення реєстрації/підміни ObjC методів
 static void swizzleClassMethod(Class cls, SEL sel, IMP newImp, IMP *origImp) {
+    if (!cls || !sel) return;
     Method m = class_getClassMethod(cls, sel);
     if (!m) return;
     *origImp = method_setImplementation(m, newImp);
 }
 
 static void swizzleInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *origImp) {
+    if (!cls || !sel) return;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
     *origImp = method_setImplementation(m, newImp);
 }
 
-// Перехоплення викликів завершення процесу (щоб зловити момент кіку)
 __attribute__((used)) void custom_exit(int status) {
     logEventWithStack("[EXIT] exit(%d) called!", status);
     exit(status);
@@ -151,7 +149,6 @@ __attribute__((used)) void custom__exit(int status) {
     _exit(status);
 }
 
-// Підміна через __DATA,__interpose працює в dyld без mprotect на коді!
 struct interpose_s {
     void *new_func;
     void *orig_func;
@@ -173,17 +170,21 @@ static void initIntegrityTracer(void) {
     }
     pthread_mutex_unlock(&g_logMutex);
 
-    swizzleClassMethod([UIAlertController class],
+    Class alertCls = objc_getClass("UIAlertController");
+    Class vcCls    = objc_getClass("UIViewController");
+    Class winCls   = objc_getClass("UIWindow");
+
+    swizzleClassMethod(alertCls,
                        @selector(alertControllerWithTitle:message:preferredStyle:),
                        (IMP)hook_alertControllerWithTitle,
                        (IMP *)&orig_alertControllerWithTitle);
 
-    swizzleInstanceMethod([UIViewController class],
+    swizzleInstanceMethod(vcCls,
                           @selector(presentViewController:animated:completion:),
                           (IMP)hook_presentViewController,
                           (IMP *)&orig_presentViewController);
 
-    swizzleInstanceMethod([UIWindow class],
+    swizzleInstanceMethod(winCls,
                           @selector(makeKeyAndVisible),
                           (IMP)hook_makeKeyAndVisible,
                           (IMP *)&orig_makeKeyAndVisible);
