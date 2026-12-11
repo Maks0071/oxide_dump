@@ -1,41 +1,168 @@
 #import <Foundation/Foundation.h>
-#include <mach-o/dyld.h>
 #include <dlfcn.h>
-#include <stdio.h>
-#include <string.h>
+#include <execinfo.h>
+#include <mach-o/dyld.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-static FILE *g_log_file = NULL;
-static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_swizzled = 0;
+static IMP g_orig_alert_imp = NULL;
 
-static void append_log(const char *msg) {
-    pthread_mutex_lock(&g_log_lock);
-    if (!g_log_file) {
-        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        if ([paths count] > 0) {
-            NSString *logPath = [[paths objectAtIndex:0] stringByAppendingPathComponent:@"oxide_custom_loader.log"];
-            g_log_file = fopen([logPath UTF8String], "a");
+static void append_log(const char *text) {
+    if (!text) return;
+    pthread_mutex_lock(&g_lock);
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if ([paths count] > 0) {
+        NSString *filePath = [[paths firstObject] stringByAppendingPathComponent:@"oxide_il2cpp.log"];
+        FILE *fp = fopen([filePath UTF8String], "a");
+        if (fp != NULL) {
+            fputs(text, fp);
+            fflush(fp);
+            fclose(fp);
         }
     }
-    if (g_log_file) {
-        fprintf(g_log_file, "%s\n", msg);
-        fflush(g_log_file);
-    }
-    pthread_mutex_unlock(&g_log_lock);
-    NSLog(@"[MY_LOADER] %s", msg);
+    pthread_mutex_unlock(&g_lock);
 }
 
-static void on_image_added(const struct mach_header *mh, intptr_t slide) {
+static void copy_nsstring_safe(id obj, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+    if (!obj || obj == (id)kCFNull) return;
+
+    const char *raw = NULL;
+    if ([obj isKindOfClass:[NSString class]]) {
+        raw = [(NSString *)obj UTF8String];
+    }
+    if (!raw) return;
+
+    size_t j = 0;
+    for (size_t i = 0; raw[i] != '\0' && j + 1 < out_len; i++) {
+        char c = raw[i];
+        out[j++] = (c == '\n' || c == '\r') ? ' ' : c;
+    }
+    out[j] = '\0';
+}
+
+static void dump_backtrace_tag(const char *tag) {
+    void *frames[32] = {0};
+    int count = backtrace(frames, 32);
+
+    char hdr[192];
+    snprintf(hdr, sizeof(hdr), "BT_START | tag=%s | frames=%d\n", tag ? tag : "bt", count);
+    append_log(hdr);
+
+    for (int i = 0; i < count; i++) {
+        uintptr_t addr = (uintptr_t)frames[i];
+        Dl_info info;
+        memset(&info, 0, sizeof(info));
+        int ok = dladdr(frames[i], &info);
+
+        const char *fname = (ok && info.dli_fname) ? info.dli_fname : "?";
+        const char *short_name = strrchr(fname, '/');
+        short_name = short_name ? (short_name + 1) : fname;
+
+        uintptr_t base = (ok && info.dli_fbase) ? (uintptr_t)info.dli_fbase : 0;
+        uintptr_t off = (base != 0 && addr >= base) ? (addr - base) : 0;
+        const char *sname = (ok && info.dli_sname && info.dli_sname[0] != '\0') ? info.dli_sname : "-";
+
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "  BT[%02d] | mod=%s | addr=0x%lx | base=0x%lx | off=0x%lx | sym=%s\n",
+                 i,
+                 short_name,
+                 (unsigned long)addr,
+                 (unsigned long)base,
+                 (unsigned long)off,
+                 sname);
+        append_log(line);
+    }
+    append_log("BT_END\n");
+}
+
+static void on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) {
+    (void)vmaddr_slide;
     Dl_info info;
-    if (dladdr(mh, &info) && info.dli_fname) {
-        char buf[512];
-        snprintf(buf, sizeof(buf), "image_add base=%p slide=0x%lx path=%s", mh, (long)slide, info.dli_fname);
-        append_log(buf);
+    memset(&info, 0, sizeof(info));
+    const char *name = (dladdr(mh, &info) && info.dli_fname) ? info.dli_fname : "(unknown)";
+    const char *short_name = strrchr(name, '/');
+    short_name = short_name ? (short_name + 1) : name;
+
+    if (strstr(short_name, "libloader") != NULL ||
+        strstr(short_name, "UnityFramework") != NULL ||
+        strstr(short_name, "OXIDE") != NULL) {
+        char line[512];
+        snprintf(line, sizeof(line), "DYLD_ADD | mod=%s | base=0x%lx | path=%s\n",
+                 short_name, (unsigned long)(uintptr_t)mh, name);
+        append_log(line);
+    }
+}
+
+static id hooked_alert_with_title(id self, SEL _cmd, id title, id message, NSInteger preferredStyle) {
+    char t_buf[256];
+    char m_buf[512];
+    copy_nsstring_safe(title, t_buf, sizeof(t_buf));
+    copy_nsstring_safe(message, m_buf, sizeof(m_buf));
+
+    char line[832];
+    snprintf(line, sizeof(line), "ALERT_SHOWN | style=%ld | title=\"%s\" | msg=\"%s\"\n",
+             (long)preferredStyle, t_buf, m_buf);
+    append_log(line);
+
+    if (strstr(m_buf, "security threat") != NULL) {
+        dump_backtrace_tag("security_alert");
+    }
+
+    typedef id (*AlertFn)(id, SEL, id, id, NSInteger);
+    AlertFn orig_fn = (AlertFn)g_orig_alert_imp;
+    if (orig_fn != NULL) {
+        return orig_fn(self, _cmd, title, message, preferredStyle);
+    }
+    return nil;
+}
+
+static void install_alert_hook(void) {
+    pthread_mutex_lock(&g_lock);
+    if (g_swizzled) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    g_swizzled = 1;
+    pthread_mutex_unlock(&g_lock);
+
+    Class alert_cls = objc_getClass("UIAlertController");
+    if (!alert_cls) {
+        append_log("ALERT_HOOK_WAIT_CLASS\n");
+        return;
+    }
+
+    Class meta_cls = object_getClass(alert_cls);
+    SEL sel = @selector(alertControllerWithTitle:message:preferredStyle:);
+    Method m = class_getClassMethod(alert_cls, sel);
+    if (!meta_cls || !m) {
+        append_log("ALERT_HOOK_NO_METHOD\n");
+        return;
+    }
+
+    const char *types = method_getTypeEncoding(m);
+    IMP prev = class_replaceMethod(meta_cls, sel, (IMP)hooked_alert_with_title, types);
+    if (prev != NULL) {
+        g_orig_alert_imp = prev;
+        append_log("ALERT_HOOK_OK\n");
+    } else {
+        g_orig_alert_imp = method_getImplementation(m);
+        append_log("ALERT_HOOK_REPLACED_NEW\n");
     }
 }
 
 __attribute__((constructor))
-static void my_loader_init(void) {
-    append_log("constructor start");
-    _dyld_register_func_for_add_image(on_image_added);
+static void dylib_entry(void) {
+    append_log("DYLIB_CONSTRUCTOR_START\n");
+    _dyld_register_func_for_add_image(on_dyld_image_added);
+    install_alert_hook();
 }
