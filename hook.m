@@ -1,5 +1,4 @@
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <stdint.h>
@@ -194,28 +193,37 @@ static void dump_backtrace_x29(const char *tag, int max_frames) {
     }
 }
 
-/* Перехоплення показу UIAlertController / алертів через Obj-C runtime (без джейлбрейку) */
 static IMP g_orig_presentViewController = NULL;
 
-static void hooked_presentViewController(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
-    if ([vc isKindOfClass:[UIAlertController class]]) {
-        UIAlertController *alert = (UIAlertController *)vc;
+static void hooked_presentViewController(id self, SEL _cmd, id vc, BOOL animated, void (^completion)(void)) {
+    Class alertCls = objc_getClass("UIAlertController");
+    if (vc && alertCls && [vc isKindOfClass:alertCls]) {
+        NSString *title = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(title)) ?: @"";
+        NSString *message = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(message)) ?: @"";
+        NSArray *actions = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(actions)) ?: @[];
+
         bt_log(@"[ALERT] UIAlertController title='%@' message='%@' actions=%lu",
-               alert.title ?: @"", alert.message ?: @"", (unsigned long)alert.actions.count);
-        for (UIAlertAction *act in alert.actions) {
-            bt_log(@"[ALERT_ACT] title='%@' style=%ld", act.title ?: @"", (long)act.style);
+               title, message, (unsigned long)actions.count);
+        for (id act in actions) {
+            NSString *actTitle = ((id (*)(id, SEL))objc_msgSend)(act, @selector(title)) ?: @"";
+            NSInteger style = ((NSInteger (*)(id, SEL))objc_msgSend)(act, @selector(style));
+            bt_log(@"[ALERT_ACT] title='%@' style=%ld", actTitle, (long)style);
         }
         dump_backtrace_x29("UIAlertController", 32);
     }
 
     if (g_orig_presentViewController) {
-        ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))g_orig_presentViewController)(
+        ((void (*)(id, SEL, id, BOOL, void (^)(void)))g_orig_presentViewController)(
             self, _cmd, vc, animated, completion);
     }
 }
 
 static void install_alert_hook(void) {
-    Class vcClass = [UIViewController class];
+    Class vcClass = objc_getClass("UIViewController");
+    if (!vcClass) {
+        bt_log(@"[ALERT_HOOK] UIViewController class not yet available");
+        return;
+    }
     SEL sel = @selector(presentViewController:animated:completion:);
     Method m = class_getInstanceMethod(vcClass, sel);
     if (!m) {
