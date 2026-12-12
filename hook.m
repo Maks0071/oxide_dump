@@ -1,11 +1,70 @@
 #import <Foundation/Foundation.h>
-#include <stdint.h>
-#include <stddef.h>
-#include <string.h>
-#include <dlfcn.h>
-#include <mach/mach.h>
-#include <mach/vm_map.h>
-#include <mach-o/dyld.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <stdint.h>
+#import <stddef.h>
+#import <stdarg.h>
+#import <string.h>
+#import <stdio.h>
+#include <pthread.h>
+#import <dlfcn.h>
+#import <mach/mach.h>
+#import <mach/vm_map.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSString *g_log_path = nil;
+
+static NSString *init_log_file_path(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *dir = docs.firstObject ?: NSTemporaryDirectory();
+    NSString *path = [dir stringByAppendingPathComponent:@"oxide_bt.log"];
+
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [[NSFileManager defaultManager] createFileAtPath:path contents:[NSData data] attributes:@{
+            NSFileProtectionKey: NSFileProtectionNone
+        }];
+    } else {
+        [[NSFileManager defaultManager] setAttributes:@{
+            NSFileProtectionKey: NSFileProtectionNone
+        } ofItemAtPath:path error:nil];
+    }
+    return path;
+}
+
+static void bt_log(NSString *format, ...) {
+    if (!format) return;
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+
+    NSLog(@"%@", msg);
+
+    pthread_mutex_lock(&g_log_lock);
+    if (!g_log_path) {
+        g_log_path = init_log_file_path();
+    }
+
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"HH:mm:ss.SSS";
+    NSString *ts = [fmt stringFromDate:[NSDate date]];
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+
+    NSString *line = [NSString stringWithFormat:@"[%@] [tid:%llu] %@\n", ts, (unsigned long long)tid, msg];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+
+    FILE *fp = fopen([g_log_path UTF8String], "ab");
+    if (fp) {
+        fwrite([data bytes], 1, [data length], fp);
+        fflush(fp);
+        fclose(fp);
+    }
+    pthread_mutex_unlock(&g_log_lock);
+}
 
 static BOOL is_readable_ptr(uintptr_t addr, size_t size) {
     if (addr == 0 || size == 0 || (addr & 0x7) != 0) {
@@ -49,32 +108,58 @@ static const char *short_image_name(const char *full_path) {
     return slash ? (slash + 1) : full_path;
 }
 
-static uintptr_t image_base_for_addr(uintptr_t addr, const char **out_name) {
+static uintptr_t image_base_for_addr(uintptr_t addr, const char **out_name, intptr_t *out_slide) {
     Dl_info info;
     memset(&info, 0, sizeof(info));
     if (dladdr((const void *)addr, &info) != 0 && info.dli_fbase != NULL) {
         if (out_name) {
             *out_name = short_image_name(info.dli_fname);
         }
+        if (out_slide) {
+            *out_slide = 0;
+            uint32_t count = _dyld_image_count();
+            for (uint32_t i = 0; i < count; i++) {
+                if ((const void *)_dyld_get_image_header(i) == info.dli_fbase) {
+                    *out_slide = _dyld_get_image_vmaddr_slide(i);
+                    break;
+                }
+            }
+        }
         return (uintptr_t)info.dli_fbase;
     }
     if (out_name) {
         *out_name = "<unknown>";
     }
+    if (out_slide) {
+        *out_slide = 0;
+    }
     return 0;
 }
 
+static void dump_loaded_images(void) {
+    uint32_t count = _dyld_image_count();
+    bt_log(@"[IMAGES] Count=%u", count);
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        const struct mach_header *hdr = _dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        if (name && (strstr(name, "OXIDE") || strstr(name, "libloader") || strstr(name, "UnityFramework") || i < 5 || i > count - 6)) {
+            bt_log(@"[IMG #%03u] %s | hdr=%p | slide=0x%lx", i, short_image_name(name), hdr, (long)slide);
+        }
+    }
+}
+
 static void dump_backtrace_x29(const char *tag, int max_frames) {
-    if (max_frames <= 0) max_frames = 16;
+    if (max_frames <= 0) max_frames = 24;
     if (max_frames > 64) max_frames = 64;
 
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    NSLog(@"[BT:%s] Start fp=0x%lx", tag ? tag : "trace", (unsigned long)fp);
+    bt_log(@"[BT:%s] Start fp=0x%lx", tag ? tag : "trace", (unsigned long)fp);
 
     for (int i = 0; i < max_frames; i++) {
         if (!is_readable_ptr(fp, sizeof(uintptr_t) * 2)) {
-            NSLog(@"[BT:%s]  #%02d stop: unreadable/unaligned fp=0x%lx",
-                  tag ? tag : "trace", i, (unsigned long)fp);
+            bt_log(@"[BT:%s]  #%02d stop: unreadable/unaligned fp=0x%lx",
+                   tag ? tag : "trace", i, (unsigned long)fp);
             break;
         }
 
@@ -82,23 +167,24 @@ static void dump_backtrace_x29(const char *tag, int max_frames) {
         uintptr_t lr = *(const uintptr_t *)(fp + 0x8);
 
         if (lr == 0) {
-            NSLog(@"[BT:%s]  #%02d lr=0x0 (end)", tag ? tag : "trace", i);
+            bt_log(@"[BT:%s]  #%02d lr=0x0 (end)", tag ? tag : "trace", i);
             break;
         }
 
         uintptr_t call_addr = (lr >= 4) ? (lr - 4) : lr;
         const char *mod_name = NULL;
-        uintptr_t base = image_base_for_addr(call_addr, &mod_name);
+        intptr_t slide = 0;
+        uintptr_t base = image_base_for_addr(call_addr, &mod_name, &slide);
 
         if (base != 0 && call_addr >= base) {
             uintptr_t rva = call_addr - base;
-            NSLog(@"[BT:%s]  #%02d %s + 0x%lx (lr=0x%lx, fp=0x%lx)",
-                  tag ? tag : "trace", i, mod_name, (unsigned long)rva,
-                  (unsigned long)lr, (unsigned long)fp);
+            bt_log(@"[BT:%s]  #%02d %s + 0x%lx (slide=0x%lx, lr=0x%lx, fp=0x%lx)",
+                   tag ? tag : "trace", i, mod_name, (unsigned long)rva,
+                   (long)slide, (unsigned long)lr, (unsigned long)fp);
         } else {
-            NSLog(@"[BT:%s]  #%02d %s addr=0x%lx (lr=0x%lx, fp=0x%lx)",
-                  tag ? tag : "trace", i, mod_name, (unsigned long)call_addr,
-                  (unsigned long)lr, (unsigned long)fp);
+            bt_log(@"[BT:%s]  #%02d %s addr=0x%lx (lr=0x%lx, fp=0x%lx)",
+                   tag ? tag : "trace", i, mod_name, (unsigned long)call_addr,
+                   (unsigned long)lr, (unsigned long)fp);
         }
 
         if (next_fp == 0 || next_fp == fp || next_fp <= fp) {
@@ -108,8 +194,61 @@ static void dump_backtrace_x29(const char *tag, int max_frames) {
     }
 }
 
+/* Перехоплення показу UIAlertController / алертів через Obj-C runtime (без джейлбрейку) */
+static IMP g_orig_presentViewController = NULL;
+
+static void hooked_presentViewController(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+    if ([vc isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *alert = (UIAlertController *)vc;
+        bt_log(@"[ALERT] UIAlertController title='%@' message='%@' actions=%lu",
+               alert.title ?: @"", alert.message ?: @"", (unsigned long)alert.actions.count);
+        for (UIAlertAction *act in alert.actions) {
+            bt_log(@"[ALERT_ACT] title='%@' style=%ld", act.title ?: @"", (long)act.style);
+        }
+        dump_backtrace_x29("UIAlertController", 32);
+    }
+
+    if (g_orig_presentViewController) {
+        ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))g_orig_presentViewController)(
+            self, _cmd, vc, animated, completion);
+    }
+}
+
+static void install_alert_hook(void) {
+    Class vcClass = [UIViewController class];
+    SEL sel = @selector(presentViewController:animated:completion:);
+    Method m = class_getInstanceMethod(vcClass, sel);
+    if (!m) {
+        bt_log(@"[ALERT_HOOK] presentViewController method not found");
+        return;
+    }
+    g_orig_presentViewController = method_getImplementation(m);
+    method_setImplementation(m, (IMP)hooked_presentViewController);
+    bt_log(@"[ALERT_HOOK] Hooked UIViewController presentViewController:animated:completion:");
+}
+
+static void on_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) {
+    Dl_info info;
+    if (dladdr(mh, &info) && info.dli_fname) {
+        const char *short_name = short_image_name(info.dli_fname);
+        if (strstr(short_name, "libloader") || strstr(short_name, "OXIDE")) {
+            bt_log(@"[DYLD_ADD] %s hdr=%p slide=0x%lx", short_name, mh, (long)vmaddr_slide);
+            dump_backtrace_x29("dyld_add", 16);
+        }
+    }
+}
+
 __attribute__((constructor))
 static void on_lsign_dylib_load(void) {
-    NSLog(@"[BT] Injected dylib loaded via LSign");
-    dump_backtrace_x29("ctor", 16);
+    g_log_path = init_log_file_path();
+    bt_log(@"=== [OXIDE_BT] Loaded via LSign | log=%@ ===", g_log_path);
+    dump_loaded_images();
+    dump_backtrace_x29("ctor", 24);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        install_alert_hook();
+        dump_backtrace_x29("main_queue_ready", 20);
+    });
+
+    _dyld_register_func_for_add_image(on_image_added);
 }
