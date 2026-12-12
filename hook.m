@@ -1,24 +1,24 @@
 #import <Foundation/Foundation.h>
-#import <stdint.h>
-#import <stddef.h>
-#import <string.h>
-#import <dlfcn.h>
-#import <mach/mach.h>
-#import <mach/mach_vm.h>
-#import <mach-o/dyld.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#include <mach-o/dyld.h>
 
 static BOOL is_readable_ptr(uintptr_t addr, size_t size) {
     if (addr == 0 || size == 0 || (addr & 0x7) != 0) {
         return NO;
     }
 
-    mach_vm_address_t region_addr = (mach_vm_address_t)addr;
-    mach_vm_size_t region_size = 0;
+    vm_address_t region_addr = (vm_address_t)addr;
+    vm_size_t region_size = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t info_cnt = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t object_name = MACH_PORT_NULL;
 
-    kern_return_t kr = mach_vm_region(
+    kern_return_t kr = vm_region_64(
         mach_task_self(),
         &region_addr,
         &region_size,
@@ -112,9 +112,4 @@ __attribute__((constructor))
 static void on_lsign_dylib_load(void) {
     NSLog(@"[BT] Injected dylib loaded via LSign");
     dump_backtrace_x29("ctor", 16);
-}
-
-    // 0x417d1c: cbz x0, LAB_00417e88 (60 0b 00 b4) -> b LAB_00417e88 (5b 00 00 14)
-    static const uint8_t kPatchJump[4] = { 0x5b, 0x00, 0x00, 0x14 };
-    write_patch_bytes(base + 0x417d1c, kPatchJump, sizeof(kPatchJump));
 }
