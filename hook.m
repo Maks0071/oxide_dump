@@ -132,7 +132,7 @@ static BOOL is_readable_bytes(uintptr_t addr, size_t len) {
 }
 
 static void log_cstr_if_interesting(const char *tag, const char *s) {
-    if (!s || g_nsstr_log_count >= 250) return;
+    if (!s || g_nsstr_log_count >= 500) return;
     if (!is_readable_bytes((uintptr_t)s, 16)) return;
 
     char buf[256];
@@ -150,7 +150,9 @@ static void log_cstr_if_interesting(const char *tag, const char *s) {
 
     if (strstr(buf, "OXIDE") || strstr(buf, "oxide") || strstr(buf, "threat") ||
         strstr(buf, "Support") || strstr(buf, "REF") || strstr(buf, "security") ||
-        g_nsstr_log_count < 60) {
+        strstr(buf, "error") || strstr(buf, "Error") || strstr(buf, "fail") ||
+        strstr(buf, "cheat") || strstr(buf, "hook") || strstr(buf, "jail") ||
+        strstr(buf, "libloader") || strstr(buf, "api-")) {
         g_nsstr_log_count++;
         bt_log(@"[NSSTR:%s #%d] '%s'", tag, g_nsstr_log_count, buf);
     }
@@ -280,6 +282,14 @@ static void dump_backtrace_x29(const char *tag, int max_frames) {
     }
 }
 
+static BOOL is_security_threat_alert(NSString *title, NSString *message) {
+    NSString *t = title ?: @"";
+    NSString *m = message ?: @"";
+    return ([m rangeOfString:@"OXIDE detected a potential security threat" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([m rangeOfString:@"Support REF:" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+           ([t rangeOfString:@"security threat" options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
 static IMP g_orig_presentViewController = NULL;
 
 static void hooked_presentViewController(id self, SEL _cmd, id vc, BOOL animated, void (^completion)(void)) {
@@ -289,7 +299,9 @@ static void hooked_presentViewController(id self, SEL _cmd, id vc, BOOL animated
         NSString *message = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(message)) ?: @"";
         NSArray *actions = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(actions)) ?: @[];
 
-        bt_log(@"[ALERT] UIAlertController title='%@' message='%@' actions=%lu",
+        BOOL blockThisAlert = is_security_threat_alert(title, message);
+        bt_log(@"[ALERT%@] UIAlertController title='%@' message='%@' actions=%lu",
+               blockThisAlert ? @"_BLOCKED" : @"",
                title, message, (unsigned long)actions.count);
         for (id act in actions) {
             NSString *actTitle = ((id (*)(id, SEL))objc_msgSend)(act, @selector(title)) ?: @"";
@@ -297,6 +309,13 @@ static void hooked_presentViewController(id self, SEL _cmd, id vc, BOOL animated
             bt_log(@"[ALERT_ACT] title='%@' style=%ld", actTitle, (long)style);
         }
         dump_backtrace_x29("UIAlertController", 32);
+
+        if (blockThisAlert) {
+            if (completion) {
+                completion();
+            }
+            return;
+        }
     }
 
     if (g_orig_presentViewController) {
