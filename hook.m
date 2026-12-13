@@ -267,19 +267,24 @@ static uintptr_t find_libloader_header(void) {
 static void try_install_31711c_hook(void) {
     if (g_hooked_31711c) return;
     uintptr_t base = find_libloader_header();
-    if (base == 0) return;
-
-    MSHookFunction_t mshook = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (!mshook) {
-        bt_log(@"[31711C] MSHookFunction not found in loaded symbols");
+    if (base == 0) {
+        bt_log(@"[31711C] libloader not found yet");
         return;
     }
 
+    void *sym = dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (!sym) {
+        bt_log(@"[31711C] MSHookFunction symbol not found");
+        return;
+    }
+
+    MSHookFunction_t mshook = (MSHookFunction_t)sym;
     void *target = (void *)(base + 0x31711c);
+    bt_log(@"[31711C] About to hook base=0x%lx target=%p mshook=%p", (unsigned long)base, target, sym);
+
     mshook(target, (void *)hooked_31711c, (void **)&g_orig_31711c);
     g_hooked_31711c = YES;
-    bt_log(@"[31711C] Hooked libloader base=0x%lx target=%p orig=%p",
-           (unsigned long)base, target, (void *)g_orig_31711c);
+    bt_log(@"[31711C] Hooked OK orig=%p", (void *)g_orig_31711c);
 }
 
 static IMP g_orig_presentViewController = NULL;
@@ -328,9 +333,6 @@ static void on_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) 
     Dl_info info;
     if (dladdr(mh, &info) && info.dli_fname) {
         const char *short_name = short_image_name(info.dli_fname);
-        if (strstr(short_name, "libloader")) {
-            try_install_31711c_hook();
-        }
         if (strstr(short_name, "libloader") || strstr(short_name, "OXIDE")) {
             bt_log(@"[DYLD_ADD] %s hdr=%p slide=0x%lx", short_name, mh, (long)vmaddr_slide);
             dump_backtrace_x29("dyld_add", 16);
@@ -343,12 +345,11 @@ static void on_lsign_dylib_load(void) {
     g_log_path = init_log_file_path();
     bt_log(@"=== [OXIDE_BT] Loaded via LSign | log=%@ ===", g_log_path);
     dump_loaded_images();
-    try_install_31711c_hook();
     dump_backtrace_x29("ctor", 24);
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        try_install_31711c_hook();
         install_alert_hook();
+        try_install_31711c_hook();
         dump_backtrace_x29("main_queue_ready", 20);
     });
 
