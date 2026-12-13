@@ -7,14 +7,22 @@
 #import <string.h>
 #import <stdio.h>
 #include <pthread.h>
-#import <dlfcn.h>
+#include <dlfcn.h>
 #import <mach/mach.h>
 #import <mach/vm_map.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 
+typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+typedef char *(*fn_31711c_t)(char *param_1, uintptr_t param_2, int param_3);
+
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_log_path = nil;
+static NSDateFormatter *g_time_fmt = nil;
+
+static fn_31711c_t g_orig_31711c = NULL;
+static BOOL g_hooked_31711c = NO;
+static int g_str_log_count = 0;
 
 static NSString *init_log_file_path(void) {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -46,10 +54,12 @@ static void bt_log(NSString *format, ...) {
     if (!g_log_path) {
         g_log_path = init_log_file_path();
     }
+    if (!g_time_fmt) {
+        g_time_fmt = [[NSDateFormatter alloc] init];
+        g_time_fmt.dateFormat = @"HH:mm:ss.SSS";
+    }
 
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.dateFormat = @"HH:mm:ss.SSS";
-    NSString *ts = [fmt stringFromDate:[NSDate date]];
+    NSString *ts = [g_time_fmt stringFromDate:[NSDate date]];
     uint64_t tid = 0;
     pthread_threadid_np(NULL, &tid);
 
@@ -97,6 +107,34 @@ static BOOL is_readable_ptr(uintptr_t addr, size_t size) {
     }
 
     return (info.protection & VM_PROT_READ) != 0;
+}
+
+static BOOL is_readable_bytes(uintptr_t addr, size_t len) {
+    if (addr == 0 || len == 0) return NO;
+    uintptr_t page_start = addr & ~(uintptr_t)0xfff;
+    uintptr_t page_end = (addr + len + 0xfff) & ~(uintptr_t)0xfff;
+    if (page_end < page_start) return NO;
+
+    for (uintptr_t cur = page_start; cur < page_end; cur += 0x1000) {
+        vm_address_t reg_addr = (vm_address_t)cur;
+        vm_size_t reg_size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(
+            mach_task_self(),
+            &reg_addr,
+            &reg_size,
+            VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&info,
+            &cnt,
+            &obj
+        );
+        if (kr != KERN_SUCCESS || (info.protection & VM_PROT_READ) == 0) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 static const char *short_image_name(const char *full_path) {
@@ -193,6 +231,57 @@ static void dump_backtrace_x29(const char *tag, int max_frames) {
     }
 }
 
+static char *hooked_31711c(char *param_1, uintptr_t param_2, int param_3) {
+    char *ret = g_orig_31711c ? g_orig_31711c(param_1, param_2, param_3) : NULL;
+
+    if (ret && g_str_log_count < 300 && is_readable_bytes((uintptr_t)ret, 64)) {
+        char buf[256];
+        size_t i = 0;
+        for (; i < sizeof(buf) - 1; i++) {
+            if (((uintptr_t)(ret + i) & 0xfff) == 0 && i > 0) {
+                if (!is_readable_bytes((uintptr_t)(ret + i), 1)) break;
+            }
+            char c = ret[i];
+            if (c == '\0') break;
+            buf[i] = (c >= 32 && c < 127) ? c : '.';
+        }
+        buf[i] = '\0';
+        g_str_log_count++;
+        bt_log(@"[STR_31711C #%d] id=0x%lx out='%s'", g_str_log_count, (unsigned long)param_2, buf);
+    }
+
+    return ret;
+}
+
+static uintptr_t find_libloader_header(void) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "libloader") != NULL) {
+            return (uintptr_t)_dyld_get_image_header(i);
+        }
+    }
+    return 0;
+}
+
+static void try_install_31711c_hook(void) {
+    if (g_hooked_31711c) return;
+    uintptr_t base = find_libloader_header();
+    if (base == 0) return;
+
+    MSHookFunction_t mshook = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (!mshook) {
+        bt_log(@"[31711C] MSHookFunction not found in loaded symbols");
+        return;
+    }
+
+    void *target = (void *)(base + 0x31711c);
+    mshook(target, (void *)hooked_31711c, (void **)&g_orig_31711c);
+    g_hooked_31711c = YES;
+    bt_log(@"[31711C] Hooked libloader base=0x%lx target=%p orig=%p",
+           (unsigned long)base, target, (void *)g_orig_31711c);
+}
+
 static IMP g_orig_presentViewController = NULL;
 
 static void hooked_presentViewController(id self, SEL _cmd, id vc, BOOL animated, void (^completion)(void)) {
@@ -239,6 +328,9 @@ static void on_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) 
     Dl_info info;
     if (dladdr(mh, &info) && info.dli_fname) {
         const char *short_name = short_image_name(info.dli_fname);
+        if (strstr(short_name, "libloader")) {
+            try_install_31711c_hook();
+        }
         if (strstr(short_name, "libloader") || strstr(short_name, "OXIDE")) {
             bt_log(@"[DYLD_ADD] %s hdr=%p slide=0x%lx", short_name, mh, (long)vmaddr_slide);
             dump_backtrace_x29("dyld_add", 16);
@@ -251,9 +343,11 @@ static void on_lsign_dylib_load(void) {
     g_log_path = init_log_file_path();
     bt_log(@"=== [OXIDE_BT] Loaded via LSign | log=%@ ===", g_log_path);
     dump_loaded_images();
+    try_install_31711c_hook();
     dump_backtrace_x29("ctor", 24);
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        try_install_31711c_hook();
         install_alert_hook();
         dump_backtrace_x29("main_queue_ready", 20);
     });
