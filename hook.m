@@ -16,7 +16,10 @@
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_log_path = nil;
 static NSDateFormatter *g_time_fmt = nil;
-static int g_nsstr_log_count = 0;
+static int g_nsstr_seen_total = 0;
+static int g_nsstr_logged_count = 0;
+static BOOL g_nsstr_hooked = NO;
+static BOOL g_alert_hooked = NO;
 
 static NSString *init_log_file_path(void) {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -131,9 +134,23 @@ static BOOL is_readable_bytes(uintptr_t addr, size_t len) {
     return YES;
 }
 
-static void log_cstr_if_interesting(const char *tag, const char *s) {
-    if (!s || g_nsstr_log_count >= 500) return;
-    if (!is_readable_bytes((uintptr_t)s, 16)) return;
+static BOOL str_contains_case_insensitive(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return NO;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return YES;
+    }
+    return NO;
+}
+
+static void log_cstr_early(const char *tag, const char *s) {
+    if (!s || g_nsstr_logged_count >= 800) return;
+    if (!is_readable_bytes((uintptr_t)s, 8)) return;
 
     char buf[256];
     size_t i = 0;
@@ -148,44 +165,57 @@ static void log_cstr_if_interesting(const char *tag, const char *s) {
     buf[i] = '\0';
     if (i == 0) return;
 
-    if (strstr(buf, "OXIDE") || strstr(buf, "oxide") || strstr(buf, "threat") ||
-        strstr(buf, "Support") || strstr(buf, "REF") || strstr(buf, "security") ||
-        strstr(buf, "error") || strstr(buf, "Error") || strstr(buf, "fail") ||
-        strstr(buf, "cheat") || strstr(buf, "hook") || strstr(buf, "jail") ||
-        strstr(buf, "libloader") || strstr(buf, "api-")) {
-        g_nsstr_log_count++;
-        bt_log(@"[NSSTR:%s #%d] '%s'", tag, g_nsstr_log_count, buf);
+    g_nsstr_seen_total++;
+
+    BOOL match = (g_nsstr_seen_total <= 120) ||
+                 str_contains_case_insensitive(buf, "oxide") ||
+                 str_contains_case_insensitive(buf, "threat") ||
+                 str_contains_case_insensitive(buf, "support") ||
+                 str_contains_case_insensitive(buf, "ref") ||
+                 str_contains_case_insensitive(buf, "security") ||
+                 str_contains_case_insensitive(buf, "loadcontrol") ||
+                 str_contains_case_insensitive(buf, "lsign") ||
+                 str_contains_case_insensitive(buf, "libloader") ||
+                 str_contains_case_insensitive(buf, "error") ||
+                 str_contains_case_insensitive(buf, "fail") ||
+                 str_contains_case_insensitive(buf, "cheat") ||
+                 str_contains_case_insensitive(buf, "hook") ||
+                 str_contains_case_insensitive(buf, "jail") ||
+                 str_contains_case_insensitive(buf, "api-");
+
+    if (match) {
+        g_nsstr_logged_count++;
+        bt_log(@"[NSSTR:%s tot=%d #%d] '%s'", tag, g_nsstr_seen_total, g_nsstr_logged_count, buf);
     }
 }
 
 static IMP g_orig_stringWithUTF8String = NULL;
 static id hooked_stringWithUTF8String(id self, SEL _cmd, const char *nullTerminatedCString) {
-    log_cstr_if_interesting("cls_utf8", nullTerminatedCString);
+    log_cstr_early("cls_utf8", nullTerminatedCString);
     return ((id (*)(id, SEL, const char *))g_orig_stringWithUTF8String)(self, _cmd, nullTerminatedCString);
 }
 
 static IMP g_orig_initWithUTF8String = NULL;
 static id hooked_initWithUTF8String(id self, SEL _cmd, const char *nullTerminatedCString) {
-    log_cstr_if_interesting("init_utf8", nullTerminatedCString);
+    log_cstr_early("init_utf8", nullTerminatedCString);
     return ((id (*)(id, SEL, const char *))g_orig_initWithUTF8String)(self, _cmd, nullTerminatedCString);
 }
 
 static void install_nsstring_hooks(void) {
+    if (g_nsstr_hooked) return;
     Class nsStr = objc_getClass("NSString");
     if (!nsStr) return;
 
     Method mCls = class_getClassMethod(nsStr, @selector(stringWithUTF8String:));
-    if (mCls) {
-        g_orig_stringWithUTF8String = method_getImplementation(mCls);
-        method_setImplementation(mCls, (IMP)hooked_stringWithUTF8String);
-    }
-
     Method mInst = class_getInstanceMethod(nsStr, @selector(initWithUTF8String:));
-    if (mInst) {
+    if (mCls && mInst) {
+        g_orig_stringWithUTF8String = method_getImplementation(mCls);
         g_orig_initWithUTF8String = method_getImplementation(mInst);
+        method_setImplementation(mCls, (IMP)hooked_stringWithUTF8String);
         method_setImplementation(mInst, (IMP)hooked_initWithUTF8String);
+        g_nsstr_hooked = YES;
+        bt_log(@"[NSSTR_HOOK] Installed stringWithUTF8String: & initWithUTF8String:");
     }
-    bt_log(@"[NSSTR_HOOK] Installed stringWithUTF8String: & initWithUTF8String:");
 }
 
 static const char *short_image_name(const char *full_path) {
@@ -231,7 +261,7 @@ static void dump_loaded_images(void) {
         const char *name = _dyld_get_image_name(i);
         const struct mach_header *hdr = _dyld_get_image_header(i);
         intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        if (name && (strstr(name, "OXIDE") || strstr(name, "libloader") || strstr(name, "UnityFramework") || i < 5 || i > count - 6)) {
+        if (name && (strstr(name, "OXIDE") || strstr(name, "libloader") || strstr(name, "LoadControl") || strstr(name, "UnityFramework") || i < 5 || i > count - 6)) {
             bt_log(@"[IMG #%03u] %s | hdr=%p | slide=0x%lx", i, short_image_name(name), hdr, (long)slide);
         }
     }
@@ -325,6 +355,7 @@ static void hooked_presentViewController(id self, SEL _cmd, id vc, BOOL animated
 }
 
 static void install_alert_hook(void) {
+    if (g_alert_hooked) return;
     Class vcClass = objc_getClass("UIViewController");
     if (!vcClass) {
         bt_log(@"[ALERT_HOOK] UIViewController class not yet available");
@@ -338,6 +369,7 @@ static void install_alert_hook(void) {
     }
     g_orig_presentViewController = method_getImplementation(m);
     method_setImplementation(m, (IMP)hooked_presentViewController);
+    g_alert_hooked = YES;
     bt_log(@"[ALERT_HOOK] Hooked UIViewController presentViewController:animated:completion:");
 }
 
@@ -345,7 +377,7 @@ static void on_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) 
     Dl_info info;
     if (dladdr(mh, &info) && info.dli_fname) {
         const char *short_name = short_image_name(info.dli_fname);
-        if (strstr(short_name, "libloader") || strstr(short_name, "OXIDE")) {
+        if (strstr(short_name, "libloader") || strstr(short_name, "OXIDE") || strstr(short_name, "LoadControl")) {
             bt_log(@"[DYLD_ADD] %s hdr=%p slide=0x%lx", short_name, mh, (long)vmaddr_slide);
             dump_backtrace_x29("dyld_add", 16);
         }
@@ -358,6 +390,9 @@ static void on_lsign_dylib_load(void) {
     bt_log(@"=== [OXIDE_BT] Loaded via LSign | log=%@ ===", g_log_path);
     dump_loaded_images();
     dump_backtrace_x29("ctor", 24);
+
+    install_nsstring_hooks();
+    install_alert_hook();
 
     dispatch_async(dispatch_get_main_queue(), ^{
         install_nsstring_hooks();
