@@ -13,16 +13,10 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 
-typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
-typedef char *(*fn_31711c_t)(char *param_1, uintptr_t param_2, int param_3);
-
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_log_path = nil;
 static NSDateFormatter *g_time_fmt = nil;
-
-static fn_31711c_t g_orig_31711c = NULL;
-static BOOL g_hooked_31711c = NO;
-static int g_str_log_count = 0;
+static int g_nsstr_log_count = 0;
 
 static NSString *init_log_file_path(void) {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -137,6 +131,61 @@ static BOOL is_readable_bytes(uintptr_t addr, size_t len) {
     return YES;
 }
 
+static void log_cstr_if_interesting(const char *tag, const char *s) {
+    if (!s || g_nsstr_log_count >= 250) return;
+    if (!is_readable_bytes((uintptr_t)s, 16)) return;
+
+    char buf[256];
+    size_t i = 0;
+    for (; i < sizeof(buf) - 1; i++) {
+        if (((uintptr_t)(s + i) & 0xfff) == 0 && i > 0) {
+            if (!is_readable_bytes((uintptr_t)(s + i), 1)) break;
+        }
+        char c = s[i];
+        if (c == '\0') break;
+        buf[i] = (c >= 32 && c < 127) ? c : '.';
+    }
+    buf[i] = '\0';
+    if (i == 0) return;
+
+    if (strstr(buf, "OXIDE") || strstr(buf, "oxide") || strstr(buf, "threat") ||
+        strstr(buf, "Support") || strstr(buf, "REF") || strstr(buf, "security") ||
+        g_nsstr_log_count < 60) {
+        g_nsstr_log_count++;
+        bt_log(@"[NSSTR:%s #%d] '%s'", tag, g_nsstr_log_count, buf);
+    }
+}
+
+static IMP g_orig_stringWithUTF8String = NULL;
+static id hooked_stringWithUTF8String(id self, SEL _cmd, const char *nullTerminatedCString) {
+    log_cstr_if_interesting("cls_utf8", nullTerminatedCString);
+    return ((id (*)(id, SEL, const char *))g_orig_stringWithUTF8String)(self, _cmd, nullTerminatedCString);
+}
+
+static IMP g_orig_initWithUTF8String = NULL;
+static id hooked_initWithUTF8String(id self, SEL _cmd, const char *nullTerminatedCString) {
+    log_cstr_if_interesting("init_utf8", nullTerminatedCString);
+    return ((id (*)(id, SEL, const char *))g_orig_initWithUTF8String)(self, _cmd, nullTerminatedCString);
+}
+
+static void install_nsstring_hooks(void) {
+    Class nsStr = objc_getClass("NSString");
+    if (!nsStr) return;
+
+    Method mCls = class_getClassMethod(nsStr, @selector(stringWithUTF8String:));
+    if (mCls) {
+        g_orig_stringWithUTF8String = method_getImplementation(mCls);
+        method_setImplementation(mCls, (IMP)hooked_stringWithUTF8String);
+    }
+
+    Method mInst = class_getInstanceMethod(nsStr, @selector(initWithUTF8String:));
+    if (mInst) {
+        g_orig_initWithUTF8String = method_getImplementation(mInst);
+        method_setImplementation(mInst, (IMP)hooked_initWithUTF8String);
+    }
+    bt_log(@"[NSSTR_HOOK] Installed stringWithUTF8String: & initWithUTF8String:");
+}
+
 static const char *short_image_name(const char *full_path) {
     if (!full_path || *full_path == '\0') {
         return "<unknown>";
@@ -231,62 +280,6 @@ static void dump_backtrace_x29(const char *tag, int max_frames) {
     }
 }
 
-static char *hooked_31711c(char *param_1, uintptr_t param_2, int param_3) {
-    char *ret = g_orig_31711c ? g_orig_31711c(param_1, param_2, param_3) : NULL;
-
-    if (ret && g_str_log_count < 300 && is_readable_bytes((uintptr_t)ret, 64)) {
-        char buf[256];
-        size_t i = 0;
-        for (; i < sizeof(buf) - 1; i++) {
-            if (((uintptr_t)(ret + i) & 0xfff) == 0 && i > 0) {
-                if (!is_readable_bytes((uintptr_t)(ret + i), 1)) break;
-            }
-            char c = ret[i];
-            if (c == '\0') break;
-            buf[i] = (c >= 32 && c < 127) ? c : '.';
-        }
-        buf[i] = '\0';
-        g_str_log_count++;
-        bt_log(@"[STR_31711C #%d] id=0x%lx out='%s'", g_str_log_count, (unsigned long)param_2, buf);
-    }
-
-    return ret;
-}
-
-static uintptr_t find_libloader_header(void) {
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "libloader") != NULL) {
-            return (uintptr_t)_dyld_get_image_header(i);
-        }
-    }
-    return 0;
-}
-
-static void try_install_31711c_hook(void) {
-    if (g_hooked_31711c) return;
-    uintptr_t base = find_libloader_header();
-    if (base == 0) {
-        bt_log(@"[31711C] libloader not found yet");
-        return;
-    }
-
-    void *sym = dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (!sym) {
-        bt_log(@"[31711C] MSHookFunction symbol not found");
-        return;
-    }
-
-    MSHookFunction_t mshook = (MSHookFunction_t)sym;
-    void *target = (void *)(base + 0x31711c);
-    bt_log(@"[31711C] About to hook base=0x%lx target=%p mshook=%p", (unsigned long)base, target, sym);
-
-    mshook(target, (void *)hooked_31711c, (void **)&g_orig_31711c);
-    g_hooked_31711c = YES;
-    bt_log(@"[31711C] Hooked OK orig=%p", (void *)g_orig_31711c);
-}
-
 static IMP g_orig_presentViewController = NULL;
 
 static void hooked_presentViewController(id self, SEL _cmd, id vc, BOOL animated, void (^completion)(void)) {
@@ -348,8 +341,8 @@ static void on_lsign_dylib_load(void) {
     dump_backtrace_x29("ctor", 24);
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        install_nsstring_hooks();
         install_alert_hook();
-        try_install_31711c_hook();
         dump_backtrace_x29("main_queue_ready", 20);
     });
 
