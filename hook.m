@@ -6,6 +6,7 @@
 #import <stdarg.h>
 #import <string.h>
 #import <stdio.h>
+#import <ctype.h>
 #include <pthread.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -15,7 +16,6 @@
 #import <mach/vm_map.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
-#import <substrate.h>
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_log_path = nil;
@@ -377,86 +377,32 @@ static void install_alert_hook(void) {
     bt_log(@"[ALERT_HOOK] Hooked UIViewController presentViewController:animated:completion:");
 }
 
-static void (*g_orig_exit)(int) __attribute__((noreturn)) = NULL;
-static void hooked_exit(int code) __attribute__((noreturn)) {
-    bt_log(@"[TERM:exit] code=%d (0x%x)", code, (unsigned int)code);
-    dump_backtrace_x29("exit", 32);
-    if (g_orig_exit) {
-        g_orig_exit(code);
-    }
-    _exit(code);
+static void on_atexit_handler(void) {
+    bt_log(@"[TERM:atexit] process exiting");
+    dump_backtrace_x29("atexit", 24);
 }
 
-static void (*g_orig__exit)(int) __attribute__((noreturn)) = NULL;
-static void hooked__exit(int code) __attribute__((noreturn)) {
-    bt_log(@"[TERM:_exit] code=%d (0x%x)", code, (unsigned int)code);
-    dump_backtrace_x29("_exit", 32);
-    if (g_orig__exit) {
-        g_orig__exit(code);
-    }
-    __builtin_trap();
+static void on_uncaught_exception(NSException *exception) {
+    bt_log(@"[TERM:NSException] name='%@' reason='%@'", exception.name, exception.reason);
+    dump_backtrace_x29("NSException", 32);
 }
 
-static void (*g_orig_abort)(void) __attribute__((noreturn)) = NULL;
-static void hooked_abort(void) __attribute__((noreturn)) {
-    bt_log(@"[TERM:abort] called");
-    dump_backtrace_x29("abort", 32);
-    if (g_orig_abort) {
-        g_orig_abort();
-    }
-    __builtin_trap();
+static void on_fatal_signal(int sig) {
+    bt_log(@"[TERM:signal] sig=%d", sig);
+    dump_backtrace_x29("signal", 32);
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
-static int (*g_orig_raise)(int) = NULL;
-static int hooked_raise(int sig) {
-    bt_log(@"[TERM:raise] sig=%d", sig);
-    dump_backtrace_x29("raise", 32);
-    return g_orig_raise ? g_orig_raise(sig) : 0;
-}
+static void install_term_observers(void) {
+    atexit(on_atexit_handler);
+    NSSetUncaughtExceptionHandler(&on_uncaught_exception);
 
-static int (*g_orig_kill)(pid_t, int) = NULL;
-static int hooked_kill(pid_t pid, int sig) {
-    bt_log(@"[TERM:kill] pid=%d sig=%d", (int)pid, sig);
-    dump_backtrace_x29("kill", 32);
-    return g_orig_kill ? g_orig_kill(pid, sig) : -1;
-}
-
-static void (*g_orig_objc_terminate)(void) __attribute__((noreturn)) = NULL;
-static void hooked_objc_terminate(void) __attribute__((noreturn)) {
-    bt_log(@"[TERM:objc_terminate] called");
-    dump_backtrace_x29("objc_terminate", 32);
-    if (g_orig_objc_terminate) {
-        g_orig_objc_terminate();
+    int sigs[] = {SIGABRT, SIGILL, SIGSEGV, SIGBUS, SIGFPE, SIGTRAP, SIGSYS, SIGTERM};
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        signal(sigs[i], on_fatal_signal);
     }
-    __builtin_trap();
-}
-
-static void install_term_hooks(void) {
-    void *sym_exit = dlsym(RTLD_DEFAULT, "exit");
-    if (sym_exit) {
-        MSHookFunction(sym_exit, (void *)hooked_exit, (void **)&g_orig_exit);
-    }
-    void *sym__exit = dlsym(RTLD_DEFAULT, "_exit");
-    if (sym__exit) {
-        MSHookFunction(sym__exit, (void *)hooked__exit, (void **)&g_orig__exit);
-    }
-    void *sym_abort = dlsym(RTLD_DEFAULT, "abort");
-    if (sym_abort) {
-        MSHookFunction(sym_abort, (void *)hooked_abort, (void **)&g_orig_abort);
-    }
-    void *sym_raise = dlsym(RTLD_DEFAULT, "raise");
-    if (sym_raise) {
-        MSHookFunction(sym_raise, (void *)hooked_raise, (void **)&g_orig_raise);
-    }
-    void *sym_kill = dlsym(RTLD_DEFAULT, "kill");
-    if (sym_kill) {
-        MSHookFunction(sym_kill, (void *)hooked_kill, (void **)&g_orig_kill);
-    }
-    void *sym_objc_term = dlsym(RTLD_DEFAULT, "objc_terminate");
-    if (sym_objc_term) {
-        MSHookFunction(sym_objc_term, (void *)hooked_objc_terminate, (void **)&g_orig_objc_terminate);
-    }
-    bt_log(@"[TERM_HOOK] Installed exit/_exit/abort/raise/kill/objc_terminate hooks");
+    bt_log(@"[TERM_HOOK] Installed atexit, NSException & signal observers (no substrate.h)");
 }
 
 static void on_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) {
@@ -479,7 +425,7 @@ static void on_lsign_dylib_load(void) {
 
     install_nsstring_hooks();
     install_alert_hook();
-    install_term_hooks();
+    install_term_observers();
 
     dispatch_async(dispatch_get_main_queue(), ^{
         install_nsstring_hooks();
